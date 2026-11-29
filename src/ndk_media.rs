@@ -227,12 +227,7 @@ pub fn reset_media_diagnostics() {
 
 /// Returns true exactly once per session when the first decoded frame is rendered onto SurfaceView.
 pub fn check_unreported_first_frame() -> bool {
-    if DIAG_RENDERED.load(Ordering::Acquire) > 0
-        && !FIRST_FRAME_REPORTED.swap(true, Ordering::AcqRel)
-    {
-        return true;
-    }
-    false
+    DIAG_RENDERED.load(Ordering::Acquire) > 0 && !FIRST_FRAME_REPORTED.swap(true, Ordering::AcqRel)
 }
 
 pub fn media_diagnostics() -> MediaDiagnostics {
