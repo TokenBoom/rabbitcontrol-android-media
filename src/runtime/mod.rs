@@ -1,0 +1,672 @@
+//! Process-wide Android controller runtime bridging Auth, Signal, LAN Discovery, SessionHandle,
+//! and File / Terminal / PortMap tool engines.
+
+#![allow(clippy::result_large_err)]
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rc_client_core::app_prefs::{ConnectionMode, DEFAULT_BITRATE_BPS, DEFAULT_FPS};
+use rc_client_core::auth_client::{save_auth_session, AuthSessionManager, StoredAuthSession};
+use rc_client_core::cert_manager::CertManager;
+use rc_client_core::codec_selector::{
+    cached_or_platform_decode_caps, default_hardware_caps_cache_path, save_hardware_caps_cache,
+    trigger_default_hardware_caps_probe, HardwareCapsCacheEntry, HardwareCapsCacheKey,
+};
+use rc_client_core::config_paths::{acquire_file_lock, ENV_CONFIG_DIR};
+use rc_client_core::host_bridge::HostHandle;
+use rc_client_core::lan_discovery::{discover_local_lan_ipv4s, LanDiscoveryHandle};
+use rc_client_core::proxy::{set_global_proxy_config, ProxyConfig};
+use rc_client_core::server_config::{ServerConfig, ServerConnectionState, ServerStatusSnapshot};
+use rc_client_core::session_bridge::{SessionHandle, SessionMtlsBundle};
+use rc_client_core::signal_client::{
+    DeviceStatusEvent, DeviceWolCapabilityEvent, SignalClientHandle, SignalClientOptions,
+    TokenProvider, TokenRefresher,
+};
+use rc_client_core::ui_error::{codes, resolve_ui_error, ErrorPlatform, IntoUiError, UiError};
+use rc_client_core::upnp::UpnpStatus;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[cfg(test)]
+use crate::ndk_media::{prefer_hardware_decode, set_prefer_hardware_decode};
+use crate::ndk_media::{set_codec_candidates, CodecCandidate};
+use crate::platform_android::register_android_hooks;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSessionRequest {
+    /// Either a 9-digit device code or `ip:port`.
+    pub target: String,
+    pub password: Option<String>,
+    pub watch_only: bool,
+    #[serde(default)]
+    pub force_relay: bool,
+    #[serde(default = "default_true")]
+    pub encrypt_connection: bool,
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_enabled: bool,
+    /// Optional explicit stream override; when 0, route-aware defaults are chosen.
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub fps: u32,
+    #[serde(default)]
+    pub bitrate_bps: u32,
+    #[serde(default)]
+    pub connection_mode: Option<String>,
+    #[serde(default)]
+    pub tools_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartHostRequest {
+    #[serde(default)]
+    pub allow_remote_assist: bool,
+    #[serde(default = "default_true")]
+    pub require_approval: bool,
+    pub password: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_assist_file_transfer: bool,
+    #[serde(default)]
+    pub auto_rotate_password: Option<bool>,
+    #[serde(default)]
+    pub auth_mode: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum SignalUiEvent {
+    Status(ServerStatusSnapshot),
+    DeviceStatus(DeviceStatusEvent),
+    DeviceWolStatus(DeviceWolCapabilityEvent),
+    Kicked { reason: String },
+}
+
+pub struct AndroidRuntime {
+    pub(super) device_name: Mutex<String>,
+    pub(super) device_key: String,
+    pub(super) auth_path: PathBuf,
+    pub auth: AuthSessionManager,
+    pub(super) cert_mgr: Arc<CertManager>,
+    pub(super) signal: Mutex<Option<Arc<SignalClientHandle>>>,
+    pub(super) signal_events: Arc<Mutex<VecDeque<SignalUiEvent>>>,
+    pub(super) signal_snapshot: Arc<Mutex<ServerStatusSnapshot>>,
+    pub(super) signal_dirty: Arc<AtomicBool>,
+    pub(super) last_reported_refresh: Mutex<String>,
+    pub(super) lan: Mutex<Option<LanDiscoveryHandle>>,
+    pub(super) session: RwLock<Option<SessionHandle>>,
+    pub(super) last_session_running: AtomicBool,
+    pub(super) session_epoch: AtomicU64,
+    pub(super) host: Mutex<Option<HostHandle>>,
+    pub(super) last_host_running: AtomicBool,
+    pub(super) host_allow_remote_assist: AtomicBool,
+    pub(super) host_allow_assist_file_transfer: AtomicBool,
+    pub(super) upnp_enabled: AtomicBool,
+}
+
+static RUNTIME: OnceLock<Arc<AndroidRuntime>> = OnceLock::new();
+
+pub fn global_runtime() -> Option<Arc<AndroidRuntime>> {
+    RUNTIME.get().cloned()
+}
+
+fn resolve_device_key(provided: Option<&str>, fallback_pubkey: &str) -> String {
+    if let Some(raw) = provided {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && trimmed
+                .chars()
+                .all(|c| !c.is_control() && !c.is_whitespace())
+        {
+            return trimmed.to_string();
+        }
+    }
+    fallback_pubkey.to_string()
+}
+
+fn configure_rc_config_dir(files_dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(files_dir);
+    let already_set =
+        std::env::var_os(ENV_CONFIG_DIR).is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !already_set {
+        std::env::set_var(ENV_CONFIG_DIR, files_dir);
+    }
+}
+
+/// Persists Android's already-probed MediaCodec capabilities to `hardware-caps-cache.json`
+/// under `files_dir` and warms `rc_client_core::codec_selector`'s process store before any
+/// session connects, preventing cold-start sessions from falling back to H.264-only when
+/// `platform_supports_hevc()` (host-encode gate) returns `false`.
+fn warm_hardware_caps_cache(files_dir: &std::path::Path) {
+    configure_rc_config_dir(files_dir);
+    let enc = rc_pipeline::platform_encode_capabilities();
+    let dec = rc_pipeline::platform_decode_capabilities();
+    let refinement = rc_pipeline::platform_refinement_capability();
+    let entry = HardwareCapsCacheEntry::new(
+        HardwareCapsCacheKey::current_default(),
+        enc,
+        dec.clone(),
+        refinement,
+    );
+    let cache_path = default_hardware_caps_cache_path();
+    let _ = save_hardware_caps_cache(&cache_path, &entry);
+    // Initializes `PROCESS_HW_CAPS_STORE` synchronously from the freshly written cache file,
+    // or triggers an async refresh if the store was already populated earlier with stale caps.
+    if cached_or_platform_decode_caps(true) != dec {
+        let _ = trigger_default_hardware_caps_probe();
+    }
+}
+
+pub fn init_runtime(
+    files_dir: PathBuf,
+    device_name: String,
+    stable_device_key: Option<String>,
+    codecs: Vec<CodecCandidate>,
+) -> Result<Arc<AndroidRuntime>, UiError> {
+    register_android_hooks();
+    if !codecs.is_empty() || RUNTIME.get().is_none() {
+        set_codec_candidates(codecs);
+    }
+    warm_hardware_caps_cache(&files_dir);
+
+    if let Some(rt) = RUNTIME.get() {
+        *rt.device_name.lock().unwrap_or_else(|e| e.into_inner()) = device_name;
+        return Ok(Arc::clone(rt));
+    }
+
+    let certs_dir = files_dir.join("certs");
+    let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir).map_err(|detail| {
+        resolve_ui_error(
+            codes::PKI_ERROR,
+            ErrorPlatform::Android,
+            &[],
+            None,
+            Some(detail),
+        )
+    })?);
+    let device_key =
+        resolve_device_key(stable_device_key.as_deref(), &cert_mgr.device_pubkey_hex());
+    let auth_path = files_dir.join("auth.json");
+    let auth = AuthSessionManager::new(
+        ServerConfig::default(),
+        auth_path.clone(),
+        Arc::clone(&cert_mgr),
+    );
+    let instance_id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let lan = LanDiscoveryHandle::spawn(instance_id, device_name.clone());
+
+    let rt = Arc::new(AndroidRuntime {
+        device_name: Mutex::new(device_name),
+        device_key,
+        auth_path,
+        auth,
+        cert_mgr,
+        signal: Mutex::new(None),
+        signal_events: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
+        signal_snapshot: Arc::new(Mutex::new(ServerConfig::default().disabled_snapshot())),
+        signal_dirty: Arc::new(AtomicBool::new(true)),
+        last_reported_refresh: Mutex::new(String::new()),
+        lan: Mutex::new(Some(lan)),
+        session: RwLock::new(None),
+        last_session_running: AtomicBool::new(false),
+        session_epoch: AtomicU64::new(0),
+        host: Mutex::new(None),
+        last_host_running: AtomicBool::new(false),
+        host_allow_remote_assist: AtomicBool::new(false),
+        host_allow_assist_file_transfer: AtomicBool::new(true),
+        upnp_enabled: AtomicBool::new(false),
+    });
+
+    let _ = RUNTIME.set(Arc::clone(&rt));
+    Ok(RUNTIME.get().cloned().unwrap_or(rt))
+}
+
+fn resolve_connection_mode_and_relay(
+    raw_mode: Option<&str>,
+    req_force_relay: bool,
+) -> (ConnectionMode, bool) {
+    let mode = raw_mode
+        .and_then(ConnectionMode::parse_lossy)
+        .unwrap_or(if req_force_relay {
+            ConnectionMode::TcpRelay
+        } else {
+            ConnectionMode::Auto
+        });
+    let force_relay = req_force_relay || mode == ConnectionMode::TcpRelay;
+    (mode, force_relay)
+}
+
+/// Resolves initial stream parameters for `open_session`:
+/// keeps `(0, 0)` when unspecified so the host retains its active display mode and auto-HiDPI,
+/// and applies `core v0.2.12` defaults (`60fps`, `14 Mbps`) unless explicitly overridden.
+fn resolve_initial_stream_params(
+    req_width: u32,
+    req_height: u32,
+    req_fps: u32,
+    req_bitrate_bps: u32,
+) -> (u32, u32, u32, u32) {
+    (
+        if req_width > 0 { req_width } else { 0 },
+        if req_height > 0 { req_height } else { 0 },
+        if req_fps > 0 { req_fps } else { DEFAULT_FPS },
+        if req_bitrate_bps > 0 {
+            req_bitrate_bps
+        } else {
+            DEFAULT_BITRATE_BPS
+        },
+    )
+}
+
+mod host;
+mod session;
+pub use session::decode_mouse_button;
+#[cfg(test)]
+mod tests;
+
+impl AndroidRuntime {
+    pub fn cert_manager(&self) -> Arc<CertManager> {
+        Arc::clone(&self.cert_mgr)
+    }
+
+    pub fn device_name(&self) -> String {
+        self.device_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Stable device key (anchored to Android SSAID when provided, falling back to device Ed25519 pubkey).
+    pub fn device_key(&self) -> String {
+        self.device_key.clone()
+    }
+
+    pub fn current_device_id(&self) -> Option<String> {
+        self.signal_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_id
+            .clone()
+            .or_else(|| self.auth.server_config().cached_device_id)
+    }
+
+    /// Persists an externally obtained/restored session to `auth.json` and updates in-memory state
+    /// so `AuthSessionManager::ensure_valid_access_token()` can safely refresh tokens on Android.
+    pub fn apply_and_persist_session(&self, stored: StoredAuthSession) {
+        let _file_lock = acquire_file_lock(&self.auth_path, Duration::from_secs(5));
+        let _ = save_auth_session(&self.auth_path, &stored);
+        self.auth.apply_external_session(stored);
+        self.signal_dirty.store(true, Ordering::Release);
+    }
+
+    pub(super) fn build_signal_client_options(
+        &self,
+        token_provider: Option<TokenProvider>,
+        token_refresher: Option<TokenRefresher>,
+    ) -> SignalClientOptions {
+        SignalClientOptions {
+            token_provider,
+            token_refresher,
+            device_pubkey: Some(self.cert_mgr.device_pubkey_hex()),
+            allow_remote_assist: self.host_allow_remote_assist.load(Ordering::Acquire),
+            allow_remote_control: Some(self.last_host_running.load(Ordering::Acquire)),
+            dynamic_lan_discovery: true,
+            upnp_enabled: self.upnp_enabled.load(Ordering::Acquire),
+        }
+    }
+
+    /// Synchronizes the active signal handle into any running `HostHandle`.
+    /// Callers MUST NOT hold `self.signal` when calling this to preserve lock ordering.
+    pub(super) fn sync_host_signal_client(&self, signal: Option<Arc<SignalClientHandle>>) {
+        if let Some(host) = self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            host.set_signal_client(signal);
+        }
+    }
+
+    pub fn ensure_signal_started(&self) {
+        let cfg = self.auth.server_config();
+        if !cfg.is_configured() {
+            return;
+        }
+        let Some(sess) = self.auth.current_session() else {
+            return;
+        };
+        if sess.must_change_password {
+            return;
+        }
+
+        let mut active_sig: Option<Arc<SignalClientHandle>> = None;
+        let mut spawned = false;
+        {
+            let mut sig_guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = sig_guard.as_ref() {
+                let st = existing.status();
+                if st.enabled
+                    && st.server_host == cfg.server_host
+                    && st.signal_port == cfg.signal_port
+                    && st.relay_port == cfg.relay_port
+                    && matches!(
+                        st.state,
+                        ServerConnectionState::Connected | ServerConnectionState::Connecting
+                    )
+                {
+                    active_sig = Some(Arc::clone(existing));
+                }
+            }
+
+            if active_sig.is_none() {
+                if let Some(old) = sig_guard.take() {
+                    old.request_stop();
+                }
+
+                let preferred: Vec<SocketAddr> = cfg
+                    .signal_addr()
+                    .and_then(|s| s.parse::<SocketAddr>().ok())
+                    .into_iter()
+                    .collect();
+                let lan_addrs: Vec<String> = discover_local_lan_ipv4s(&preferred)
+                    .into_iter()
+                    .map(|ip| ip.to_string())
+                    .collect();
+
+                // Clone an Arc-backed token provider that queries the singleton runtime.
+                let token_provider: TokenProvider = Arc::new(|| {
+                    let rt = global_runtime().ok_or_else(|| "runtime uninitialized".to_string())?;
+                    rt.auth
+                        .ensure_valid_access_token()
+                        .map_err(|e| e.to_string())
+                });
+                let token_refresher: TokenRefresher = Arc::new(|failed_token: &str| {
+                    let rt = global_runtime().ok_or_else(|| "runtime uninitialized".to_string())?;
+                    rt.auth
+                        .refresh_after_unauthorized(failed_token)
+                        .map_err(|e| e.to_string())
+                });
+
+                let opts =
+                    self.build_signal_client_options(Some(token_provider), Some(token_refresher));
+
+                let events_tx = Arc::clone(&self.signal_events);
+                let snap_store = Arc::clone(&self.signal_snapshot);
+                let dirty_flag = Arc::clone(&self.signal_dirty);
+                let handle = Arc::new(SignalClientHandle::spawn_with_options(
+                    cfg,
+                    self.device_name(),
+                    lan_addrs,
+                    opts,
+                    move |snapshot| {
+                        *snap_store.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+                        dirty_flag.store(true, Ordering::Release);
+                        if snapshot.state == ServerConnectionState::Connected {
+                            if let Some(ref did) = snapshot.device_id {
+                                let did_bg = did.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("rc-cert-ensure".to_string())
+                                    .spawn(move || {
+                                        if let Some(rt) = global_runtime() {
+                                            let _ = rt.auth.ensure_device_cert(&did_bg);
+                                        }
+                                    });
+                            }
+                        }
+                        let mut q = events_tx.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.len() >= 128 {
+                            q.pop_front();
+                        }
+                        q.push_back(SignalUiEvent::Status(snapshot));
+                    },
+                ));
+                *sig_guard = Some(Arc::clone(&handle));
+                active_sig = Some(handle);
+                spawned = true;
+            }
+        }
+        if spawned {
+            self.signal_dirty.store(true, Ordering::Release);
+        }
+        if active_sig.is_some() {
+            self.sync_host_signal_client(active_sig);
+        }
+    }
+
+    pub fn stop_signal_and_session(&self) {
+        self.stop_host();
+        self.disconnect_session(false);
+        let old = self.signal.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(old) = old {
+            old.request_stop();
+        }
+        *self
+            .signal_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ServerConfig::default().disabled_snapshot();
+        self.signal_dirty.store(true, Ordering::Release);
+        self.sync_host_signal_client(None);
+    }
+
+    pub(super) fn pump_incoming_relay(&self) {
+        let mut incoming_list = Vec::new();
+        {
+            let sig_guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sig) = sig_guard.as_ref() {
+                while let Some(inc) = sig.try_recv_incoming() {
+                    incoming_list.push(inc);
+                }
+            }
+        }
+        if incoming_list.is_empty() {
+            return;
+        }
+        let host_guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(host) = host_guard.as_ref() {
+            for inc in incoming_list {
+                host.offer_relay_incoming(inc);
+            }
+        } else {
+            drop(host_guard);
+            for inc in incoming_list {
+                let _ = std::thread::Builder::new()
+                    .name("rc-relay-reject".to_string())
+                    .spawn(move || {
+                        rc_client_core::relay_transport::reject_relay_incoming_fast(inc, None);
+                    });
+            }
+        }
+    }
+
+    pub fn poll_signal_events(&self) -> Option<Value> {
+        self.pump_incoming_relay();
+        let mut out = Vec::new();
+        {
+            let mut q = self.signal_events.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(ev) = q.pop_front() {
+                out.push(ev);
+            }
+        }
+        let wol_capable_map = {
+            let sig_guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sig) = sig_guard.as_ref() {
+                while let Some(dev) = sig.try_recv_device_status() {
+                    out.push(SignalUiEvent::DeviceStatus(dev));
+                }
+                while let Some(wol) = sig.try_recv_device_wol_status() {
+                    out.push(SignalUiEvent::DeviceWolStatus(wol));
+                }
+                if let Some(kicked) = sig.try_recv_kicked_reason() {
+                    out.push(SignalUiEvent::Kicked { reason: kicked });
+                }
+                Some(sig.device_wol_capable_snapshot())
+            } else {
+                None
+            }
+        };
+
+        let cur_session = self.auth.current_session();
+        let cur_refresh = cur_session
+            .as_ref()
+            .map(|s| s.refresh_token.as_str())
+            .unwrap_or("");
+        let refresh_changed = {
+            let mut last_ref = self
+                .last_reported_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last_ref.as_str() != cur_refresh {
+                *last_ref = cur_refresh.to_string();
+                true
+            } else {
+                false
+            }
+        };
+
+        let dirty = self.signal_dirty.swap(false, Ordering::AcqRel);
+        if !dirty && out.is_empty() && !refresh_changed {
+            return None;
+        }
+
+        let snapshot = self
+            .signal_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ref did) = snapshot.device_id {
+            if let Some(lan) = self.lan.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                lan.set_local_device_id(Some(did.clone()));
+            }
+        }
+        let session_tokens = cur_session.map(|s| {
+            json!({
+                "access_token": s.access_token,
+                "refresh_token": s.refresh_token,
+                "access_expires_at_unix_sec": s.access_expires_at_unix_sec,
+                "user": {
+                    "id": s.user_id,
+                    "email": s.email,
+                    "display_name": s.display_name,
+                    "role": s.role,
+                    "must_change_password": s.must_change_password,
+                }
+            })
+        });
+        Some(json!({
+            "snapshot": snapshot,
+            "events": out,
+            "sessionTokens": session_tokens,
+            "wolCapableMap": wol_capable_map,
+        }))
+    }
+
+    pub(super) fn build_mtls_bundle(
+        &self,
+        expected_peer_device_id: Option<String>,
+        expected_peer_user_id: Option<String>,
+    ) -> Option<SessionMtlsBundle> {
+        let cfg = self.auth.server_config();
+        let ca_cert_pem = cfg.ca_cert_pem?;
+        let current_uid = self.auth.current_session()?.user_id;
+        let (cert_pem, meta) = self.cert_mgr.load_device_cert()?;
+        if !meta.user_id.eq_ignore_ascii_case(current_uid.trim()) {
+            return None;
+        }
+        let key_pem = self.cert_mgr.tls_key_pem().ok()?;
+        Some(SessionMtlsBundle {
+            ca_cert_pem,
+            cert_pem,
+            key_pem,
+            local_user_id: meta.user_id,
+            expected_peer_device_id,
+            expected_peer_user_id,
+        })
+    }
+
+    pub fn upnp_status_payload(&self) -> Value {
+        let enabled = self.upnp_enabled.load(Ordering::Acquire);
+        let status = if !enabled {
+            UpnpStatus::Disabled
+        } else {
+            let sig_guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+            match sig_guard.as_ref() {
+                Some(sig) => sig.upnp_status(),
+                None => UpnpStatus::Unavailable {
+                    reason: "信令服务器未连接".to_string(),
+                },
+            }
+        };
+        json!({
+            "enabled": enabled,
+            "status": status,
+        })
+    }
+
+    pub fn set_upnp_enabled(&self, enabled: bool) -> Value {
+        self.upnp_enabled.store(enabled, Ordering::Release);
+        if let Some(sig) = self
+            .signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            sig.set_upnp_enabled(enabled);
+        }
+        self.upnp_status_payload()
+    }
+
+    pub fn set_proxy_config(&self, cfg: ProxyConfig) -> Result<Value, UiError> {
+        cfg.validate()
+            .map_err(|e| e.to_ui_error(ErrorPlatform::Android))?;
+        set_global_proxy_config(cfg.clone());
+        if let Some(sig) = self
+            .signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            sig.set_proxy_config(Some(cfg));
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    pub fn request_wol(&self, device_id: &str) -> Result<Value, UiError> {
+        self.ensure_signal_started();
+        let sig_clone = {
+            let g = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+            g.clone()
+        };
+        let sig = sig_clone.ok_or_else(|| {
+            resolve_ui_error(
+                codes::SIGNAL_NOT_STARTED,
+                ErrorPlatform::Android,
+                &[],
+                None,
+                Some("信令尚未连接，请先登录并等待服务器连接就绪".to_string()),
+            )
+        })?;
+        let ack = sig.request_wol(device_id, Duration::from_secs(10))?;
+        serde_json::to_value(ack).map_err(|e| {
+            resolve_ui_error(
+                codes::VALIDATION_INVALID_JSON,
+                ErrorPlatform::Android,
+                &[],
+                None,
+                Some(e.to_string()),
+            )
+        })
+    }
+}

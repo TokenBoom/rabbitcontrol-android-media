@@ -9,6 +9,7 @@ use rc_capture::CaptureBackend;
 use rc_client_core::platform::{
     ClientPlatformHooks, HardwareRendererOutput, PlatformDisplayMode, PreallocatedRenderSurface,
 };
+use rc_client_core::proxy::{ProxyConfig, ProxyMode, ProxyProtocol};
 use rc_decode::Decoder;
 use rc_encode::Encoder;
 use rc_pipeline::{
@@ -202,6 +203,10 @@ impl ClientPlatformHooks for AndroidPlatformHooks {
             label: "surfaceview",
         })
     }
+
+    fn resolve_system_proxy(&self) -> Option<ProxyConfig> {
+        read_android_proxy_via_jni()
+    }
 }
 
 struct AndroidAudioProvider;
@@ -222,6 +227,181 @@ impl AudioBackendProvider for AndroidAudioProvider {
 }
 
 static REGISTERED: OnceLock<()> = OnceLock::new();
+static JAVA_VM: OnceLock<jni::JavaVM> = OnceLock::new();
+
+pub(crate) fn cache_java_vm(env: &jni::JNIEnv) {
+    if JAVA_VM.get().is_none() {
+        if let Ok(vm) = env.get_java_vm() {
+            let _ = JAVA_VM.set(vm);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn set_cached_java_vm(vm: jni::JavaVM) {
+    let _ = JAVA_VM.set(vm);
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn parse_proxy_port(raw: Option<String>, default_port: u16) -> Option<u16> {
+    let Some(s) = raw else {
+        return Some(default_port);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Some(default_port);
+    }
+    let port: i32 = trimmed.parse().ok()?;
+    if (1..=65_535).contains(&port) {
+        Some(port as u16)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn normalize_proxy_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unbracketed = if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        inner.trim()
+    } else {
+        trimmed
+    };
+    if unbracketed.is_empty() {
+        None
+    } else {
+        Some(unbracketed.to_string())
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn parse_android_proxy_properties<F>(mut get_prop: F) -> Option<ProxyConfig>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    const CANDIDATES: [(&str, &str, ProxyProtocol, u16); 3] = [
+        (
+            "https.proxyHost",
+            "https.proxyPort",
+            ProxyProtocol::Http,
+            8080,
+        ),
+        (
+            "http.proxyHost",
+            "http.proxyPort",
+            ProxyProtocol::Http,
+            8080,
+        ),
+        (
+            "socksProxyHost",
+            "socksProxyPort",
+            ProxyProtocol::Socks5,
+            1080,
+        ),
+    ];
+
+    for (host_key, port_key, protocol, default_port) in CANDIDATES {
+        let Some(raw_host) = get_prop(host_key) else {
+            continue;
+        };
+        let Some(host) = normalize_proxy_host(&raw_host) else {
+            continue;
+        };
+        let Some(port) = parse_proxy_port(get_prop(port_key), default_port) else {
+            continue;
+        };
+        let cfg = ProxyConfig {
+            mode: ProxyMode::Manual,
+            protocol: Some(protocol),
+            host,
+            port,
+            username: None,
+            password: None,
+        };
+        if cfg.validate().is_ok() {
+            return Some(cfg);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "android")]
+fn read_java_system_property<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    system_cls: &jni::objects::JClass<'local>,
+    key: &str,
+) -> Option<String> {
+    use jni::objects::{JString, JValue};
+
+    let jkey = match env.new_string(key) {
+        Ok(s) => s,
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            return None;
+        }
+    };
+    let res = env.call_static_method(
+        system_cls,
+        "getProperty",
+        "(Ljava/lang/String;)Ljava/lang/String;",
+        &[JValue::Object(&jkey)],
+    );
+    let val = match res {
+        Ok(v) => v,
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            return None;
+        }
+    };
+    let obj = val.l().ok()?;
+    if obj.is_null() {
+        return None;
+    }
+    let jstr = JString::from(obj);
+    let out = env.get_string(&jstr).ok().map(String::from);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    out
+}
+
+#[cfg(target_os = "android")]
+fn read_android_proxy_via_jni() -> Option<ProxyConfig> {
+    let vm = JAVA_VM.get()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    env.with_local_frame(16, |env| -> jni::errors::Result<Option<ProxyConfig>> {
+        let system_cls = match env.find_class("java/lang/System") {
+            Ok(cls) => cls,
+            Err(_) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                return Ok(None);
+            }
+        };
+        Ok(parse_android_proxy_properties(|key| {
+            read_java_system_property(env, &system_cls, key)
+        }))
+    })
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_android_proxy_via_jni() -> Option<ProxyConfig> {
+    let _ = JAVA_VM.get();
+    None
+}
 
 pub fn register_android_hooks() {
     REGISTERED.get_or_init(|| {
@@ -242,6 +422,9 @@ mod tests {
 
     #[test]
     fn host_encode_is_h264_only_while_client_decode_advertises_hevc_and_av1() {
+        let _guard = crate::ndk_media::media_test_lock();
+        let prev_pref = crate::ndk_media::prefer_hardware_decode();
+        crate::ndk_media::set_prefer_hardware_decode(true);
         set_codec_candidates(vec![
             CodecCandidate {
                 codec: "av1".to_string(),
@@ -295,5 +478,43 @@ mod tests {
         assert!(dec_codecs.contains(&Codec::Av1));
         assert!(dec_codecs.contains(&Codec::Hevc));
         assert!(dec_codecs.contains(&Codec::H264));
+        crate::ndk_media::set_prefer_hardware_decode(prev_pref);
+    }
+
+    #[test]
+    fn resolve_system_proxy_parses_jvm_properties_and_rejects_invalid_ports() {
+        use std::collections::HashMap;
+
+        let map: HashMap<&str, &str> = [
+            ("http.proxyHost", "192.168.1.50"),
+            ("http.proxyPort", "8888"),
+        ]
+        .into_iter()
+        .collect();
+        let cfg = parse_android_proxy_properties(|k| map.get(k).map(|v| (*v).to_string()))
+            .expect("http proxy");
+        assert_eq!(cfg.mode, ProxyMode::Manual);
+        assert_eq!(cfg.protocol, Some(ProxyProtocol::Http));
+        assert_eq!(cfg.host, "192.168.1.50");
+        assert_eq!(cfg.port, 8888);
+
+        // https takes precedence when present; -1 / 0 ports are rejected cleanly.
+        let map2: HashMap<&str, &str> = [
+            ("https.proxyHost", "bad.proxy"),
+            ("https.proxyPort", "-1"),
+            ("http.proxyHost", " "),
+            ("socksProxyHost", "[::1]"),
+            ("socksProxyPort", "1080"),
+        ]
+        .into_iter()
+        .collect();
+        let cfg2 = parse_android_proxy_properties(|k| map2.get(k).map(|v| (*v).to_string()))
+            .expect("socks fallback");
+        assert_eq!(cfg2.protocol, Some(ProxyProtocol::Socks5));
+        assert_eq!(cfg2.host, "::1");
+        assert_eq!(cfg2.port, 1080);
+
+        // Non-Android host test returns None cleanly without panicking.
+        assert!(AndroidPlatformHooks.resolve_system_proxy().is_none());
     }
 }

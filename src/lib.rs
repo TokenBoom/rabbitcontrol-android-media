@@ -22,6 +22,13 @@ mod runtime;
 
 pub const CORE_ABI_VERSION: u32 = rc_client_core::version::CORE_ABI_VERSION;
 
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(vm: jni::JavaVM, _: *mut std::ffi::c_void) -> jni::sys::jint {
+    platform_android::set_cached_java_vm(vm);
+    jni::sys::JNI_VERSION_1_6
+}
+
 pub fn core_info_json() -> Value {
     let info = core_build_info();
     json!({
@@ -91,6 +98,7 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_initRuntime(
     device_key: JString,
     codecs_json: JString,
 ) -> jstring {
+    platform_android::cache_java_vm(&env);
     let Some(dir) = jstr_to_string(&mut env, &files_dir) else {
         throw_resolved_ui_error(
             &mut env,
@@ -203,12 +211,16 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_attachSurface
     _: JObject,
     surface: JObject,
 ) {
+    platform_android::cache_java_vm(&env);
     #[cfg(target_os = "android")]
     {
         if surface.is_null() {
             ndk_media::detach_surface();
         } else {
             ndk_media::attach_surface(&mut env, surface);
+            if let Some(rt) = runtime::global_runtime() {
+                rt.request_idr();
+            }
         }
     }
     #[cfg(not(target_os = "android"))]
@@ -331,7 +343,12 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setPreferHard
     _: JObject,
     prefer_hardware: jboolean,
 ) {
-    crate::ndk_media::set_prefer_hardware_decode(prefer_hardware != 0);
+    let prefer_hw = prefer_hardware != 0;
+    if let Some(rt) = runtime::global_runtime() {
+        rt.set_decode_mode(prefer_hw);
+    } else {
+        crate::ndk_media::set_prefer_hardware_decode(prefer_hw);
+    }
 }
 
 #[no_mangle]
@@ -612,6 +629,7 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setProxyConfi
     _: JObject,
     config_json: JString,
 ) -> jstring {
+    platform_android::cache_java_vm(&env);
     let Some(raw) = jstr_to_string(&mut env, &config_json) else {
         throw_resolved_ui_error(
             &mut env,

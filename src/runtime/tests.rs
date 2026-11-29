@@ -1,0 +1,496 @@
+use super::session::build_ui_session_config;
+use super::*;
+use rc_client_core::auth_client::load_auth_session;
+use rc_client_core::host_bridge::UiHostConfig;
+
+static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn resolve_device_key_prefers_valid_override_and_falls_back_on_invalid() {
+    let fallback = "fallback_pubkey_hex";
+    assert_eq!(resolve_device_key(None, fallback), fallback);
+    assert_eq!(resolve_device_key(Some(""), fallback), fallback);
+    assert_eq!(resolve_device_key(Some("   \t\n"), fallback), fallback);
+    assert_eq!(resolve_device_key(Some("bad key"), fallback), fallback);
+    assert_eq!(resolve_device_key(Some("bad\nkey"), fallback), fallback);
+    assert_eq!(
+        resolve_device_key(Some(&"a".repeat(129)), fallback),
+        fallback
+    );
+    let valid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert_eq!(resolve_device_key(Some(valid), fallback), valid);
+    assert_eq!(
+        resolve_device_key(Some(&format!("  {valid}  ")), fallback),
+        valid
+    );
+}
+
+#[test]
+fn close_active_session_only_preserves_epoch() {
+    let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rc-runtime-epoch-test-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let rt = init_runtime(
+        temp_dir.clone(),
+        "test-android".to_string(),
+        None,
+        Vec::new(),
+    )
+    .expect("init_runtime");
+    let my_epoch = rt.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    rt.close_active_session_only(false);
+    assert_eq!(rt.session_epoch.load(Ordering::Acquire), my_epoch);
+
+    rt.disconnect_session(false);
+    assert_eq!(rt.session_epoch.load(Ordering::Acquire), my_epoch + 1);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn apply_and_persist_session_writes_auth_json_and_updates_memory() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rc-runtime-auth-persist-test-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let certs_dir = temp_dir.join("certs");
+    let auth_path = temp_dir.join("auth.json");
+    let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir).expect("cert_mgr"));
+    let device_key = cert_mgr.device_pubkey_hex();
+    let auth = AuthSessionManager::new(
+        ServerConfig::default(),
+        auth_path.clone(),
+        Arc::clone(&cert_mgr),
+    );
+    let rt = AndroidRuntime {
+        device_name: Mutex::new("test-android".to_string()),
+        device_key,
+        auth_path: auth_path.clone(),
+        auth,
+        cert_mgr,
+        signal: Mutex::new(None),
+        signal_events: Arc::new(Mutex::new(VecDeque::new())),
+        signal_snapshot: Arc::new(Mutex::new(ServerConfig::default().disabled_snapshot())),
+        signal_dirty: Arc::new(AtomicBool::new(true)),
+        last_reported_refresh: Mutex::new(String::new()),
+        lan: Mutex::new(None),
+        session: RwLock::new(None),
+        last_session_running: AtomicBool::new(false),
+        session_epoch: AtomicU64::new(0),
+        host: Mutex::new(None),
+        last_host_running: AtomicBool::new(false),
+        host_allow_remote_assist: AtomicBool::new(false),
+        host_allow_assist_file_transfer: AtomicBool::new(true),
+        upnp_enabled: AtomicBool::new(false),
+    };
+
+    let stored = StoredAuthSession {
+        user_id: "user-123".to_string(),
+        email: "user@example.com".to_string(),
+        display_name: "Test".to_string(),
+        role: "user".to_string(),
+        must_change_password: false,
+        access_token: "acc-token".to_string(),
+        refresh_token: "ref-token".to_string(),
+        access_expires_at_unix_sec: 1234567890,
+        server_host: "example.com".to_string(),
+        api_port: 21118,
+    };
+
+    rt.apply_and_persist_session(stored.clone());
+
+    let disk = load_auth_session(&auth_path).expect("auth.json should exist on disk");
+    assert_eq!(disk.user_id, stored.user_id);
+    assert_eq!(disk.refresh_token, stored.refresh_token);
+    let mem = rt
+        .auth
+        .current_session()
+        .expect("in-memory session should be set");
+    assert_eq!(mem.user_id, stored.user_id);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn proxy_config_validation_error_redacts_password_in_ui_error() {
+    use rc_client_core::proxy::{ProxyMode, ProxyProtocol};
+
+    let invalid = ProxyConfig {
+        mode: ProxyMode::Manual,
+        protocol: Some(ProxyProtocol::Socks5),
+        host: String::new(),
+        port: 1080,
+        username: Some("alice".to_string()),
+        password: Some("super-secret-password".to_string()),
+    };
+    let err = invalid.validate().unwrap_err();
+    let ui_err = err.to_ui_error(ErrorPlatform::Android);
+    let serialized = serde_json::to_string(&ui_err).unwrap();
+    assert!(!serialized.contains("super-secret-password"));
+}
+
+#[test]
+fn upnp_status_payload_reflects_disabled_and_unconnected_states() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rc-android-upnp-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let cert_mgr = Arc::new(CertManager::load_or_init(temp_dir.join("certs")).unwrap());
+    let auth_path = temp_dir.join("auth.json");
+    let auth = AuthSessionManager::new(
+        ServerConfig::default(),
+        auth_path.clone(),
+        Arc::clone(&cert_mgr),
+    );
+    let rt = AndroidRuntime {
+        device_name: Mutex::new("test-android".to_string()),
+        device_key: "key".to_string(),
+        auth_path,
+        auth,
+        cert_mgr,
+        signal: Mutex::new(None),
+        signal_events: Arc::new(Mutex::new(VecDeque::new())),
+        signal_snapshot: Arc::new(Mutex::new(ServerConfig::default().disabled_snapshot())),
+        signal_dirty: Arc::new(AtomicBool::new(true)),
+        last_reported_refresh: Mutex::new(String::new()),
+        lan: Mutex::new(None),
+        session: RwLock::new(None),
+        last_session_running: AtomicBool::new(false),
+        session_epoch: AtomicU64::new(0),
+        host: Mutex::new(None),
+        last_host_running: AtomicBool::new(false),
+        host_allow_remote_assist: AtomicBool::new(false),
+        host_allow_assist_file_transfer: AtomicBool::new(true),
+        upnp_enabled: AtomicBool::new(false),
+    };
+
+    let off = rt.upnp_status_payload();
+    assert_eq!(off["enabled"], json!(false));
+    assert_eq!(off["status"]["state"], json!("disabled"));
+
+    let on_unconnected = rt.set_upnp_enabled(true);
+    assert_eq!(on_unconnected["enabled"], json!(true));
+    assert_eq!(on_unconnected["status"]["state"], json!("unavailable"));
+    assert!(!on_unconnected["status"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
+
+    let off_again = rt.set_upnp_enabled(false);
+    assert_eq!(off_again["enabled"], json!(false));
+    assert_eq!(off_again["status"]["state"], json!("disabled"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn resolve_connection_mode_and_relay_maps_modes_and_skips_lan_for_relay() {
+    assert_eq!(
+        resolve_connection_mode_and_relay(Some("auto"), false),
+        (ConnectionMode::Auto, false)
+    );
+    assert_eq!(
+        resolve_connection_mode_and_relay(Some("p2p_only"), false),
+        (ConnectionMode::P2pOnly, false)
+    );
+    assert_eq!(
+        resolve_connection_mode_and_relay(Some("tcp_relay"), false),
+        (ConnectionMode::TcpRelay, true)
+    );
+    assert_eq!(
+        resolve_connection_mode_and_relay(None, true),
+        (ConnectionMode::TcpRelay, true)
+    );
+    assert_eq!(
+        resolve_connection_mode_and_relay(None, false),
+        (ConnectionMode::Auto, false)
+    );
+}
+
+fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rc-android-{tag}-{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let cert_mgr = Arc::new(CertManager::load_or_init(temp_dir.join("certs")).unwrap());
+    let auth_path = temp_dir.join("auth.json");
+    let auth = AuthSessionManager::new(
+        ServerConfig::default(),
+        auth_path.clone(),
+        Arc::clone(&cert_mgr),
+    );
+    let rt = AndroidRuntime {
+        device_name: Mutex::new("test-android".to_string()),
+        device_key: "key".to_string(),
+        auth_path,
+        auth,
+        cert_mgr,
+        signal: Mutex::new(None),
+        signal_events: Arc::new(Mutex::new(VecDeque::new())),
+        signal_snapshot: Arc::new(Mutex::new(ServerConfig::default().disabled_snapshot())),
+        signal_dirty: Arc::new(AtomicBool::new(true)),
+        last_reported_refresh: Mutex::new(String::new()),
+        lan: Mutex::new(None),
+        session: RwLock::new(None),
+        last_session_running: AtomicBool::new(false),
+        session_epoch: AtomicU64::new(0),
+        host: Mutex::new(None),
+        last_host_running: AtomicBool::new(false),
+        host_allow_remote_assist: AtomicBool::new(false),
+        host_allow_assist_file_transfer: AtomicBool::new(true),
+        upnp_enabled: AtomicBool::new(false),
+    };
+    (rt, temp_dir)
+}
+
+#[test]
+fn build_signal_client_options_enables_dynamic_lan_discovery_and_reflects_runtime_flags() {
+    let (rt, temp_dir) = build_isolated_test_runtime("sig-opts");
+    rt.host_allow_remote_assist.store(true, Ordering::Release);
+    rt.last_host_running.store(true, Ordering::Release);
+    rt.upnp_enabled.store(true, Ordering::Release);
+
+    let opts = rt.build_signal_client_options(None, None);
+    assert!(opts.dynamic_lan_discovery);
+    assert!(opts.allow_remote_assist);
+    assert_eq!(opts.allow_remote_control, Some(true));
+    assert!(opts.upnp_enabled);
+    assert_eq!(
+        opts.device_pubkey.as_deref(),
+        Some(rt.cert_mgr.device_pubkey_hex().as_str())
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn signal_lifecycle_syncs_host_signal_client_without_deadlock() {
+    let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (rt, temp_dir) = build_isolated_test_runtime("sig-lifecycle");
+    let host = HostHandle::spawn(UiHostConfig::default()).expect("spawn local host handle");
+    *rt.host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+    rt.last_host_running.store(true, Ordering::Release);
+
+    let sig = Arc::new(SignalClientHandle::spawn_with_options(
+        ServerConfig::default(),
+        "test-android".to_string(),
+        Vec::new(),
+        rt.build_signal_client_options(None, None),
+        |_| {},
+    ));
+    *rt.signal.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&sig));
+
+    // Verify network change and full stop path release `self.signal` before locking `self.host`
+    // and terminate cleanly without deadlocking.
+    rt.sync_host_signal_client(Some(Arc::clone(&sig)));
+    rt.on_network_changed();
+    rt.stop_signal_and_session();
+
+    assert!(rt
+        .signal
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none());
+    assert!(rt.host.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn resolve_initial_stream_params_defaults_to_host_mode_and_14m_60fps() {
+    assert_eq!(
+        resolve_initial_stream_params(0, 0, 0, 0),
+        (0, 0, 60, 14_000_000)
+    );
+    assert_eq!(
+        resolve_initial_stream_params(1512, 982, 120, 30_000_000),
+        (1512, 982, 120, 30_000_000)
+    );
+}
+
+#[test]
+fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_false() {
+    use crate::ndk_media::CodecCandidate;
+    use rc_client_core::codec_selector::HardwareCapsStore;
+    use rc_encode::Codec;
+
+    let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _media_guard = crate::ndk_media::media_test_lock();
+    let prev_pref = prefer_hardware_decode();
+    set_prefer_hardware_decode(true);
+    register_android_hooks();
+    set_codec_candidates(vec![
+        CodecCandidate {
+            codec: "av1".to_string(),
+            name: "c2.qti.av1.decoder.low_latency".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 4096,
+            max_height: 2176,
+        },
+        CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.qti.hevc.decoder.low_latency".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 4096,
+            max_height: 2176,
+        },
+        CodecCandidate {
+            codec: "h264".to_string(),
+            name: "c2.qti.avc.decoder.low_latency".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 4096,
+            max_height: 2176,
+        },
+    ]);
+
+    assert!(!rc_pipeline::platform_supports_hevc());
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rc-android-hw-caps-{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::env::set_var(ENV_CONFIG_DIR, &temp_dir);
+    warm_hardware_caps_cache(&temp_dir);
+
+    let disk_store = HardwareCapsStore::new_from_disk(
+        default_hardware_caps_cache_path(),
+        HardwareCapsCacheKey::current_default(),
+    );
+    let disk_entry = disk_store
+        .cached_snapshot()
+        .expect("disk hardware-caps-cache.json should be populated by warm_hardware_caps_cache");
+    assert_eq!(
+        disk_entry.encode_caps.len(),
+        1,
+        "enc={:?}",
+        disk_entry.encode_caps
+    );
+    assert_eq!(disk_entry.encode_caps[0].codec, Codec::H264);
+    assert!(
+        disk_entry
+            .decode_caps
+            .iter()
+            .any(|c| c.codec == Codec::Hevc && c.hardware),
+        "expected Hevc hw decode cap at {:?}, got {:?}",
+        default_hardware_caps_cache_path(),
+        disk_entry.decode_caps
+    );
+    assert!(
+        disk_entry
+            .decode_caps
+            .iter()
+            .any(|c| c.codec == Codec::Av1 && c.hardware),
+        "expected Av1 hw decode cap, got {:?}",
+        disk_entry.decode_caps
+    );
+
+    let mut decode_codecs: Vec<Codec> = Vec::new();
+    for _ in 0..20 {
+        let caps = cached_or_platform_decode_caps(true);
+        decode_codecs = caps.iter().map(|c| c.codec).collect();
+        if decode_codecs.contains(&Codec::Hevc) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(decode_codecs.contains(&Codec::Hevc));
+    assert!(decode_codecs.contains(&Codec::H264));
+
+    std::env::remove_var(ENV_CONFIG_DIR);
+    set_prefer_hardware_decode(prev_pref);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested() {
+    let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _media_guard = crate::ndk_media::media_test_lock();
+    let prev = prefer_hardware_decode();
+    set_prefer_hardware_decode(false);
+
+    let req = OpenSessionRequest {
+        target: "127.0.0.1:9901".to_string(),
+        password: None,
+        watch_only: false,
+        force_relay: false,
+        encrypt_connection: false,
+        audio_enabled: true,
+        clipboard_enabled: true,
+        width: 0,
+        height: 0,
+        fps: 60,
+        bitrate_bps: 14_000_000,
+        connection_mode: None,
+        tools_only: false,
+    };
+    let cfg = build_ui_session_config(
+        &req,
+        SocketAddr::from(([127, 0, 0, 1], 9901)),
+        0,
+        0,
+        60,
+        14_000_000,
+        ConnectionMode::Auto,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("test-android".to_string()),
+    );
+    assert!(cfg.prefer_hardware);
+    assert!(!cfg.prefer_hardware_decode);
+
+    set_prefer_hardware_decode(true);
+    let hw_cfg = build_ui_session_config(
+        &req,
+        SocketAddr::from(([127, 0, 0, 1], 9901)),
+        0,
+        0,
+        60,
+        14_000_000,
+        ConnectionMode::Auto,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("test-android".to_string()),
+    );
+    assert!(hw_cfg.prefer_hardware);
+    assert!(hw_cfg.prefer_hardware_decode);
+
+    set_prefer_hardware_decode(prev);
+}

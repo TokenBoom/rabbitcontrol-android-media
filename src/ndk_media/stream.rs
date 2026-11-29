@@ -1,0 +1,427 @@
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "android")]
+use std::sync::{Arc, Condvar, Mutex};
+
+use rc_encode::Codec;
+use rc_types::FrameKind;
+
+#[cfg(target_os = "android")]
+use super::{sys, DIAG_DROPPED, DIAG_RENDERED};
+use crate::annexb::{
+    h264_sps_dimensions, hevc_sps_dimensions, inspect_annexb, inspect_av1_obus, inspect_hevc_annexb,
+};
+
+#[cfg(target_os = "android")]
+unsafe fn read_output_format_dimensions(codec: *mut sys::AMediaCodec) -> Option<(u32, u32)> {
+    use std::ffi::c_char;
+    let fmt = sys::AMediaCodec_getOutputFormat(codec);
+    if fmt.is_null() {
+        return None;
+    }
+    let mut left = 0i32;
+    let mut right = 0i32;
+    let mut top = 0i32;
+    let mut bottom = 0i32;
+    let has_crop =
+        sys::AMediaFormat_getInt32(fmt, b"crop-left\0".as_ptr() as *const c_char, &mut left)
+            && sys::AMediaFormat_getInt32(
+                fmt,
+                b"crop-right\0".as_ptr() as *const c_char,
+                &mut right,
+            )
+            && sys::AMediaFormat_getInt32(fmt, b"crop-top\0".as_ptr() as *const c_char, &mut top)
+            && sys::AMediaFormat_getInt32(
+                fmt,
+                b"crop-bottom\0".as_ptr() as *const c_char,
+                &mut bottom,
+            );
+    let dims = if has_crop && right >= left && bottom >= top {
+        let w = (right - left + 1) as u32;
+        let h = (bottom - top + 1) as u32;
+        (w >= 2 && h >= 2).then_some((w, h))
+    } else {
+        let mut w = 0i32;
+        let mut h = 0i32;
+        if sys::AMediaFormat_getInt32(fmt, b"width\0".as_ptr() as *const c_char, &mut w)
+            && sys::AMediaFormat_getInt32(fmt, b"height\0".as_ptr() as *const c_char, &mut h)
+            && w >= 2
+            && h >= 2
+        {
+            Some((w as u32, h as u32))
+        } else {
+            None
+        }
+    };
+    let _ = sys::AMediaFormat_delete(fmt);
+    dims
+}
+
+#[inline]
+pub(super) fn pack_dimensions(w: u32, h: u32) -> u64 {
+    (u64::from(w) << 32) | u64::from(h)
+}
+
+#[inline]
+fn unpack_dimensions(packed: u64) -> Option<(u32, u32)> {
+    if packed == 0 {
+        return None;
+    }
+    let w = (packed >> 32) as u32;
+    let h = (packed & 0xFFFF_FFFF) as u32;
+    (w >= 2 && h >= 2).then_some((w, h))
+}
+
+pub(super) struct DecoderStreamState {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) codec_kind: Codec,
+    last_vps: Option<Vec<u8>>,
+    last_sps: Option<Vec<u8>>,
+    last_pps: Option<Vec<u8>>,
+    last_av1_seq: Option<Vec<u8>>,
+}
+
+pub(super) struct ParsedFrameMeta {
+    pub(super) has_payload: bool,
+    pub(super) is_idr: bool,
+    pub(super) csd_changed: bool,
+    pub(super) h264_csd: Option<(Vec<u8>, Vec<u8>)>,
+    pub(super) hevc_csd0: Option<Vec<u8>>,
+}
+
+impl DecoderStreamState {
+    pub(super) fn new(width: u32, height: u32, codec_kind: Codec) -> Self {
+        Self {
+            width: width.max(2),
+            height: height.max(2),
+            codec_kind,
+            last_vps: None,
+            last_sps: None,
+            last_pps: None,
+            last_av1_seq: None,
+        }
+    }
+
+    pub(super) fn apply_output_format_packed(&mut self, packed: u64) -> bool {
+        if let Some((w, h)) = unpack_dimensions(packed) {
+            if w != self.width || h != self.height {
+                self.width = w;
+                self.height = h;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn inspect_packet(&mut self, data: &[u8], kind: FrameKind) -> ParsedFrameMeta {
+        let mut is_idr = kind == FrameKind::Idr;
+        let mut h264_csd: Option<(Vec<u8>, Vec<u8>)> = None;
+        let mut hevc_csd0: Option<Vec<u8>> = None;
+        let mut csd_changed = false;
+
+        match self.codec_kind {
+            Codec::H264 => {
+                let info = inspect_annexb(data);
+                if !info.has_vcl && !info.has_csd() {
+                    return ParsedFrameMeta {
+                        has_payload: false,
+                        is_idr,
+                        csd_changed: false,
+                        h264_csd: None,
+                        hevc_csd0: None,
+                    };
+                }
+                is_idr = is_idr || info.has_idr;
+                let sps_changed = info
+                    .sps
+                    .as_ref()
+                    .is_some_and(|s| self.last_sps.as_ref() != Some(s));
+                let pps_changed = info
+                    .pps
+                    .as_ref()
+                    .is_some_and(|p| self.last_pps.as_ref() != Some(p));
+                csd_changed = sps_changed || pps_changed;
+                if let Some(sps) = info.sps {
+                    if let Some((w, h)) = h264_sps_dimensions(&sps) {
+                        self.width = w;
+                        self.height = h;
+                    }
+                    self.last_sps = Some(sps);
+                }
+                if let Some(pps) = info.pps {
+                    self.last_pps = Some(pps);
+                }
+                if let (Some(sps), Some(pps)) = (self.last_sps.clone(), self.last_pps.clone()) {
+                    h264_csd = Some((sps, pps));
+                }
+            }
+            Codec::Hevc => {
+                let info = inspect_hevc_annexb(data);
+                if !info.has_vcl && !info.has_csd() {
+                    return ParsedFrameMeta {
+                        has_payload: false,
+                        is_idr,
+                        csd_changed: false,
+                        h264_csd: None,
+                        hevc_csd0: None,
+                    };
+                }
+                is_idr = is_idr || info.has_idr;
+                let vps_changed = info
+                    .vps
+                    .as_ref()
+                    .is_some_and(|v| self.last_vps.as_ref() != Some(v));
+                let sps_changed = info
+                    .sps
+                    .as_ref()
+                    .is_some_and(|s| self.last_sps.as_ref() != Some(s));
+                let pps_changed = info
+                    .pps
+                    .as_ref()
+                    .is_some_and(|p| self.last_pps.as_ref() != Some(p));
+                csd_changed = vps_changed || sps_changed || pps_changed;
+                if let Some(vps) = info.vps {
+                    self.last_vps = Some(vps);
+                }
+                if let Some(sps) = info.sps {
+                    if let Some((w, h)) = hevc_sps_dimensions(&sps) {
+                        self.width = w;
+                        self.height = h;
+                    }
+                    self.last_sps = Some(sps);
+                }
+                if let Some(pps) = info.pps {
+                    self.last_pps = Some(pps);
+                }
+                if let (Some(vps), Some(sps), Some(pps)) =
+                    (&self.last_vps, &self.last_sps, &self.last_pps)
+                {
+                    let mut combined = Vec::with_capacity(vps.len() + sps.len() + pps.len());
+                    combined.extend_from_slice(vps);
+                    combined.extend_from_slice(sps);
+                    combined.extend_from_slice(pps);
+                    hevc_csd0 = Some(combined);
+                }
+            }
+            Codec::Av1 => {
+                if data.is_empty() {
+                    return ParsedFrameMeta {
+                        has_payload: false,
+                        is_idr,
+                        csd_changed: false,
+                        h264_csd: None,
+                        hevc_csd0: None,
+                    };
+                }
+                let info = inspect_av1_obus(data);
+                if !info.has_frame && info.sequence_header.is_none() {
+                    return ParsedFrameMeta {
+                        has_payload: false,
+                        is_idr,
+                        csd_changed: false,
+                        h264_csd: None,
+                        hevc_csd0: None,
+                    };
+                }
+                if let Some(seq) = info.sequence_header {
+                    csd_changed = self.last_av1_seq.as_ref() != Some(&seq);
+                    if let Some((w, h)) = info.dimensions {
+                        self.width = w;
+                        self.height = h;
+                    }
+                    self.last_av1_seq = Some(seq);
+                }
+            }
+        }
+
+        ParsedFrameMeta {
+            has_payload: true,
+            is_idr,
+            csd_changed,
+            h264_csd,
+            hevc_csd0,
+        }
+    }
+}
+
+/// Dedicated background output drainer for `AMediaCodec`.
+/// Immediately releases the newest decoded frame onto `ANativeWindow` as soon as hardware
+/// decoding completes, preventing 1-frame pipeline lag and stranded final frames on static screens,
+/// while sleeping at 0% CPU when idle and joining cleanly before `flush`/`stop`/`delete`.
+#[cfg(target_os = "android")]
+pub(super) struct CodecOutputDrainer {
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+    output_size: Arc<AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "android")]
+impl CodecOutputDrainer {
+    pub(super) fn spawn(codec: *mut sys::AMediaCodec) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let output_size = Arc::new(AtomicU64::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let wake_bg = Arc::clone(&wake);
+        let size_bg = Arc::clone(&output_size);
+        let codec_addr = codec as usize;
+
+        let handle = std::thread::Builder::new()
+            .name("rc-avc-drain".to_string())
+            .spawn(move || {
+                let codec_ptr = codec_addr as *mut sys::AMediaCodec;
+                let mut seen_seq = 0u64;
+                let mut idle_polls_left = 0u32;
+                let mut info = sys::AMediaCodecBufferInfo::default();
+
+                while !stop_bg.load(Ordering::Acquire) {
+                    if idle_polls_left == 0 {
+                        let (lock, cvar) = &*wake_bg;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let guard = cvar
+                            .wait_while(guard, |seq| {
+                                *seq == seen_seq && !stop_bg.load(Ordering::Acquire)
+                            })
+                            .unwrap_or_else(|e| e.into_inner());
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        seen_seq = *guard;
+                        idle_polls_left = 20; // ~60ms active drain window after last queued input
+                    }
+
+                    let idx = unsafe {
+                        sys::AMediaCodec_dequeueOutputBuffer(codec_ptr, &mut info, 3_000)
+                    };
+                    if idx >= 0 {
+                        let mut newest_idx: Option<usize> = None;
+                        let mut dropped = 0u64;
+
+                        if info.size > 0 {
+                            newest_idx = Some(idx as usize);
+                        } else {
+                            unsafe {
+                                let _ = sys::AMediaCodec_releaseOutputBuffer(
+                                    codec_ptr,
+                                    idx as usize,
+                                    false,
+                                );
+                            }
+                        }
+
+                        // Drain any additional ready buffers non-blockingly so only the freshest frame renders
+                        loop {
+                            let next_idx = unsafe {
+                                sys::AMediaCodec_dequeueOutputBuffer(codec_ptr, &mut info, 0)
+                            };
+                            if next_idx >= 0 {
+                                let u_idx = next_idx as usize;
+                                if info.size > 0 {
+                                    if let Some(prev) = newest_idx.replace(u_idx) {
+                                        unsafe {
+                                            let _ = sys::AMediaCodec_releaseOutputBuffer(
+                                                codec_ptr, prev, false,
+                                            );
+                                        }
+                                        dropped += 1;
+                                    }
+                                } else {
+                                    unsafe {
+                                        let _ = sys::AMediaCodec_releaseOutputBuffer(
+                                            codec_ptr, u_idx, false,
+                                        );
+                                    }
+                                }
+                            } else if next_idx == sys::AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
+                                if let Some((w, h)) =
+                                    unsafe { read_output_format_dimensions(codec_ptr) }
+                                {
+                                    size_bg.store(pack_dimensions(w, h), Ordering::Release);
+                                }
+                                continue;
+                            } else if next_idx == sys::AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED {
+                                continue;
+                            } else {
+                                break;
+                            }
+                        }
+
+                        if dropped > 0 {
+                            DIAG_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+                        }
+                        if let Some(render_idx) = newest_idx {
+                            unsafe {
+                                let _ = sys::AMediaCodec_releaseOutputBuffer(
+                                    codec_ptr, render_idx, true,
+                                );
+                            }
+                            DIAG_RENDERED.fetch_add(1, Ordering::Release);
+                        }
+
+                        let cur_seq = *wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if cur_seq != seen_seq {
+                            seen_seq = cur_seq;
+                            idle_polls_left = 20;
+                        } else {
+                            idle_polls_left = idle_polls_left.max(6);
+                        }
+                    } else if idx == sys::AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
+                        if let Some((w, h)) = unsafe { read_output_format_dimensions(codec_ptr) } {
+                            size_bg.store(pack_dimensions(w, h), Ordering::Release);
+                        }
+                        continue;
+                    } else if idx == sys::AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED {
+                        continue;
+                    } else {
+                        let cur_seq = *wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if cur_seq != seen_seq {
+                            seen_seq = cur_seq;
+                            idle_polls_left = 20;
+                        } else {
+                            idle_polls_left = idle_polls_left.saturating_sub(1);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            stop,
+            wake,
+            output_size,
+            handle,
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_output_size(&self) -> u64 {
+        self.output_size.swap(0, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(super) fn notify_input_queued(&self) {
+        let (lock, cvar) = &*self.wake;
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        drop(seq);
+        cvar.notify_one();
+    }
+
+    pub(super) fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake.1.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for CodecOutputDrainer {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}

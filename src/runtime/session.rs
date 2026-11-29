@@ -1,0 +1,838 @@
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rc_client_core::app_prefs::ConnectionMode;
+use rc_client_core::display_ctrl::{DisplayControlMsg, StreamCodec};
+use rc_client_core::model::parse_connect_target;
+use rc_client_core::server_config::{
+    format_host_port, parse_device_id_input, ServerConnectionState,
+};
+use rc_client_core::session_bridge::{
+    SessionCommand, SessionHandle, SessionMtlsBundle, SessionUpdate, UiSessionConfig,
+};
+use rc_client_core::signal_client::{ConnectGrant, SignalClientHandle};
+use rc_client_core::ui_error::{
+    classify_signal_error, codes, resolve_ui_error, ErrorPlatform, IntoUiError, UiError,
+};
+use rc_input::{InputEvent, MouseButton};
+use rc_session::auth::OwnerTicketSigner;
+use serde_json::{json, Value};
+
+use crate::ndk_media::{
+    check_unreported_first_frame, media_diagnostics, prefer_hardware_decode, request_keyframe,
+    reset_media_diagnostics, set_prefer_hardware_decode,
+};
+use crate::platform_android::{
+    drain_inbound_clipboard_texts, push_local_clipboard_text, push_silent_ime_text,
+};
+
+use super::{
+    resolve_connection_mode_and_relay, resolve_initial_stream_params, AndroidRuntime,
+    OpenSessionRequest,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_ui_session_config(
+    req: &OpenSessionRequest,
+    connect_addr: SocketAddr,
+    init_w: u32,
+    init_h: u32,
+    init_fps: u32,
+    init_bps: u32,
+    connection_mode: ConnectionMode,
+    force_relay: bool,
+    encrypt_connection: bool,
+    relay_grant: Option<ConnectGrant>,
+    mtls_config: Option<SessionMtlsBundle>,
+    owner_grant: Option<rc_client_core::cert_manager::OwnerGrantPayload>,
+    owner_signer: Option<Arc<dyn OwnerTicketSigner>>,
+    lan_direct_addr: Option<SocketAddr>,
+    signal_client: Option<Arc<SignalClientHandle>>,
+    target_device_id: Option<String>,
+    self_device_id: Option<String>,
+    self_device_name: Option<String>,
+) -> UiSessionConfig {
+    UiSessionConfig {
+        connect_addr,
+        password: req.password.as_ref().filter(|p| !p.is_empty()).cloned(),
+        watch_only: req.watch_only,
+        width: init_w,
+        height: init_h,
+        fps: init_fps,
+        bitrate_bps: init_bps,
+        // Always keep platform backends active (`AndroidMediaProvider` / `AAudioPlayer` / clipboard);
+        // `prefer_hardware_decode` independently controls HW vs SW video decoding.
+        prefer_hardware: true,
+        prefer_hardware_decode: prefer_hardware_decode(),
+        clipboard_enabled: req.clipboard_enabled,
+        audio_enabled: req.audio_enabled,
+        relay_grant,
+        force_relay,
+        connection_mode,
+        tools_only: req.tools_only,
+        encrypt_connection,
+        mtls_config,
+        owner_grant,
+        owner_signer,
+        lan_direct_addr,
+        signal_client,
+        target_device_id,
+        self_device_id,
+        self_device_name,
+        self_os: Some("android".to_string()),
+    }
+}
+
+impl AndroidRuntime {
+    pub fn open_session(&self, req: OpenSessionRequest) -> Result<Value, UiError> {
+        let my_epoch = self.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let trimmed = req.target.trim();
+        let (connection_mode, force_relay) =
+            resolve_connection_mode_and_relay(req.connection_mode.as_deref(), req.force_relay);
+
+        let (connect_addr, relay_grant, lan_direct_addr, target_device_id): (
+            SocketAddr,
+            Option<ConnectGrant>,
+            Option<SocketAddr>,
+            Option<String>,
+        ) = if let Some(did) = parse_device_id_input(trimmed) {
+            // Ensure signal is running and wait briefly if currently connecting.
+            self.ensure_signal_started();
+            let sig_clone = {
+                let g = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+                g.clone()
+            };
+            let sig = sig_clone.ok_or_else(|| {
+                resolve_ui_error(
+                    codes::SIGNAL_NOT_STARTED,
+                    ErrorPlatform::Android,
+                    &[],
+                    None,
+                    Some("信令尚未连接，请先登录并等待服务器连接就绪".to_string()),
+                )
+            })?;
+            let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while sig.status().state != ServerConnectionState::Connected {
+                if self.session_epoch.load(Ordering::Acquire) != my_epoch {
+                    return Ok(json!({ "cancelled": true }));
+                }
+                if std::time::Instant::now() >= wait_deadline {
+                    let st = sig.status();
+                    let detail = st
+                        .error_message
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("{:?}", st.state));
+                    return Err(classify_signal_error(&detail, ErrorPlatform::Android));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+
+            let grant = sig
+                .request_connect(&did, Duration::from_secs(12))
+                .map_err(|detail| classify_signal_error(&detail, ErrorPlatform::Android))?;
+            if self.session_epoch.load(Ordering::Acquire) != my_epoch {
+                return Ok(json!({ "cancelled": true }));
+            }
+
+            let lan_addr = if !force_relay {
+                self.lan
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|h| h.lookup_lan_addr(&did))
+            } else {
+                None
+            };
+            (
+                SocketAddr::from(([0, 0, 0, 0], 0)),
+                Some(grant),
+                lan_addr,
+                Some(did),
+            )
+        } else {
+            let addr = parse_connect_target(trimmed).map_err(|detail| {
+                resolve_ui_error(
+                    codes::VALIDATION_INVALID_INPUT,
+                    ErrorPlatform::Android,
+                    &[],
+                    None,
+                    Some(detail),
+                )
+            })?;
+            (addr, None, None, None)
+        };
+
+        let is_direct_ip = target_device_id.is_none();
+        let encrypt_connection = if is_direct_ip {
+            false
+        } else {
+            req.encrypt_connection
+        };
+
+        let owner_grant = relay_grant.as_ref().and_then(|g| g.owner_grant.clone());
+        let owner_signer = match owner_grant.as_ref() {
+            Some(grant) => Some(Arc::new(
+                self.cert_mgr
+                    .create_owner_ticket_signer(grant.clone())
+                    .map_err(|e| {
+                        resolve_ui_error(
+                            codes::PKI_ERROR,
+                            ErrorPlatform::Android,
+                            &[],
+                            None,
+                            Some(format!("构造自控签名器失败：{e}")),
+                        )
+                    })?,
+            ) as Arc<dyn OwnerTicketSigner>),
+            None => None,
+        };
+
+        let expected_peer_user_id = if owner_grant.is_some() {
+            self.auth.current_session().map(|s| s.user_id)
+        } else {
+            None
+        };
+
+        // Ensure device cert is issued before building mTLS bundle when possible.
+        let mut cert_err: Option<UiError> = None;
+        if let Some(did) = self
+            .signal_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_id
+            .clone()
+        {
+            if let Err(e) = self.auth.ensure_device_cert(&did) {
+                cert_err = Some(e.to_ui_error(ErrorPlatform::Android));
+            }
+        }
+
+        let mtls_config = self.build_mtls_bundle(target_device_id.clone(), expected_peer_user_id);
+        if encrypt_connection && mtls_config.is_none() {
+            return Err(cert_err.unwrap_or_else(|| {
+                resolve_ui_error(
+                    codes::PKI_CERT_MISSING,
+                    ErrorPlatform::Android,
+                    &[],
+                    None,
+                    Some("本机设备证书未就绪，请重新登录或检查服务器证书".to_string()),
+                )
+            }));
+        }
+
+        // Follow host current display mode and auto-HiDPI by default (width = 0, height = 0)
+        // with core v0.2.12 defaults (60fps / 14 Mbps) unless explicitly overridden.
+        let is_lan_route = is_direct_ip || lan_direct_addr.is_some();
+        let (init_w, init_h, init_fps, init_bps) =
+            resolve_initial_stream_params(req.width, req.height, req.fps, req.bitrate_bps);
+
+        let signal_client = self
+            .signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let ui_cfg = build_ui_session_config(
+            &req,
+            connect_addr,
+            init_w,
+            init_h,
+            init_fps,
+            init_bps,
+            connection_mode,
+            force_relay,
+            encrypt_connection,
+            relay_grant,
+            mtls_config,
+            owner_grant,
+            owner_signer,
+            lan_direct_addr,
+            signal_client,
+            target_device_id.clone(),
+            self.current_device_id(),
+            Some(self.device_name()),
+        );
+
+        // Disconnect any previous session cleanly before spawning the new one.
+        self.close_active_session_only(false);
+        if self.session_epoch.load(Ordering::Acquire) != my_epoch {
+            return Ok(json!({ "cancelled": true }));
+        }
+
+        reset_media_diagnostics();
+        let handle = SessionHandle::spawn_with_surface(ui_cfg, None);
+        *self.session.write().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        self.last_session_running.store(true, Ordering::Release);
+
+        Ok(json!({
+            "started": true,
+            "epoch": my_epoch,
+            "lanHint": is_lan_route,
+            "targetLabel": target_device_id
+                .unwrap_or_else(|| format_host_port(&connect_addr.ip().to_string(), connect_addr.port())),
+        }))
+    }
+
+    pub(super) fn close_active_session_only(&self, lock_remote: bool) {
+        let old = self
+            .session
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.last_session_running.store(false, Ordering::Release);
+        if let Some(handle) = old {
+            if lock_remote {
+                handle.request_lock_on_disconnect();
+            }
+            let _ = handle.tools().detach_all_terminals();
+            handle.join();
+        }
+    }
+
+    pub fn disconnect_session(&self, lock_remote: bool) {
+        self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        self.close_active_session_only(lock_remote);
+    }
+
+    pub fn on_network_changed(&self) {
+        if let Some(lan) = self.lan.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            lan.clear_and_refresh();
+        }
+        let sig_opt = {
+            self.signal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        if let Some(sig) = sig_opt {
+            sig.trigger_reconnect("network_route_changed");
+            self.sync_host_signal_client(Some(sig));
+        } else {
+            self.ensure_signal_started();
+        }
+        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = g.as_ref() {
+            handle.send(SessionCommand::ProbeNow);
+        }
+    }
+
+    pub fn request_idr(&self) {
+        request_keyframe();
+        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = g.as_ref() {
+            handle.request_idr();
+        }
+    }
+
+    pub fn set_decode_mode(&self, prefer_hw: bool) {
+        set_prefer_hardware_decode(prefer_hw);
+        self.request_idr();
+    }
+
+    pub fn send_command(&self, cmd_json: &Value) -> Result<(), String> {
+        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = g.as_ref() else {
+            return Err("当前无活动会话".to_string());
+        };
+        let kind = cmd_json["type"].as_str().unwrap_or("");
+        match kind {
+            "disconnect" => {
+                drop(g);
+                self.disconnect_session(cmd_json["lockRemote"].as_bool().unwrap_or(false));
+            }
+            "set_watch_only" => {
+                let enabled = cmd_json["enabled"].as_bool().unwrap_or(false);
+                handle.set_watch_only(enabled);
+            }
+            "set_bitrate" => {
+                let bps = cmd_json["bps"].as_u64().unwrap_or(0) as u32;
+                handle.send(SessionCommand::SetBitrate { bps });
+            }
+            "set_stream_params" => {
+                let width = cmd_json["width"].as_u64().unwrap_or(0) as u32;
+                let height = cmd_json["height"].as_u64().unwrap_or(0) as u32;
+                let fps = cmd_json["fps"].as_u64().unwrap_or(0) as u32;
+                handle.send(SessionCommand::SetStreamParams { width, height, fps });
+            }
+            "set_clipboard_enabled" => {
+                let enabled = cmd_json["enabled"].as_bool().unwrap_or(true);
+                handle.send(SessionCommand::SetClipboardEnabled { enabled });
+            }
+            "set_audio_muted" => {
+                let muted = cmd_json["muted"].as_bool().unwrap_or(false);
+                handle.send(SessionCommand::SetAudioMuted { muted });
+            }
+            "set_codec" => {
+                if let Some(raw) = cmd_json["codec"].as_str() {
+                    if let Some(codec) = StreamCodec::parse_lossy(raw) {
+                        handle.send(SessionCommand::SetCodec { codec });
+                    }
+                }
+            }
+            "set_decode_mode" => {
+                let prefer_hw = cmd_json["preferHardware"].as_bool().unwrap_or(true);
+                set_prefer_hardware_decode(prefer_hw);
+                request_keyframe();
+                handle.request_idr();
+            }
+            "set_media_paused" => {
+                let paused = cmd_json["paused"].as_bool().unwrap_or(false);
+                handle.send(SessionCommand::SetMediaPaused { paused });
+            }
+            "probe_now" => {
+                handle.send(SessionCommand::ProbeNow);
+            }
+            "set_still_refinement_enabled" => {
+                let enabled = cmd_json["enabled"].as_bool().unwrap_or(true);
+                handle.send(SessionCommand::SetStillRefinementEnabled { enabled });
+            }
+            "lock_remote_screen" => {
+                handle.send(SessionCommand::LockRemoteScreen);
+            }
+            "request_idr" => {
+                request_keyframe();
+                handle.request_idr();
+            }
+            "set_privacy_mode" => {
+                let mode = cmd_json["mode"].as_str().unwrap_or("off").to_string();
+                let preset = cmd_json["preset"]
+                    .as_str()
+                    .unwrap_or(if mode == "privacy" { "preset-1" } else { "" })
+                    .to_string();
+                let custom_image_base64 = cmd_json["customImageBase64"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                handle.send_display_ctrl(DisplayControlMsg::SetPrivacyMode {
+                    mode,
+                    preset,
+                    custom_image_base64,
+                });
+            }
+            "set_host_mute" => {
+                let muted = cmd_json["muted"].as_bool().unwrap_or(false);
+                let restore_on_exit = cmd_json["restoreOnExit"].as_bool().unwrap_or(true);
+                handle.send_display_ctrl(DisplayControlMsg::SetHostMute {
+                    muted,
+                    restore_on_exit,
+                });
+            }
+            "list_displays" => {
+                handle.send_display_ctrl(DisplayControlMsg::ListDisplays);
+            }
+            "switch_display" => {
+                let display_id = cmd_json["displayId"].as_u64().unwrap_or(0) as u32;
+                handle.send_display_ctrl(DisplayControlMsg::SwitchDisplay { display_id });
+            }
+            "create_virtual_display" => {
+                let width = cmd_json["width"].as_u64().unwrap_or(1920) as u32;
+                let height = cmd_json["height"].as_u64().unwrap_or(1080) as u32;
+                let hidpi = cmd_json["hidpi"].as_bool().unwrap_or(false);
+                handle.send_display_ctrl(DisplayControlMsg::CreateVirtualDisplay {
+                    width,
+                    height,
+                    hidpi,
+                });
+            }
+            "remove_virtual_display" => {
+                let display_id = cmd_json["displayId"].as_u64().unwrap_or(0) as u32;
+                handle.send_display_ctrl(DisplayControlMsg::RemoveVirtualDisplay { display_id });
+            }
+            "upgrade_to_desktop" => {
+                handle.upgrade_to_desktop(None);
+            }
+            "terminal_unlock" => {
+                let password = cmd_json["password"].as_str().unwrap_or("").to_string();
+                let username = cmd_json["username"]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                handle.submit_terminal_unlock(password, username)?;
+            }
+            "set_mouse_mode" => {
+                let mode = match cmd_json["mode"].as_str().unwrap_or("smart").trim() {
+                    "remote" => "remote",
+                    "local" => "local",
+                    _ => "smart",
+                }
+                .to_string();
+                handle.send_display_ctrl(DisplayControlMsg::SetMouseMode { mode });
+            }
+            "trigger_remote_update" => {
+                let req_val = if cmd_json["request"].is_object() {
+                    &cmd_json["request"]
+                } else {
+                    cmd_json
+                };
+                let req: rc_client_core::updater::RemoteUpdateRequest =
+                    serde_json::from_value(req_val.clone())
+                        .map_err(|e| format!("无效远程更新参数: {e}"))?;
+                if req.target_version.trim().is_empty()
+                    || req.download_url.trim().is_empty()
+                    || req.expected_sha256.trim().is_empty()
+                    || req.asset_name.trim().is_empty()
+                {
+                    return Err("远程更新参数缺少必填字段".to_string());
+                }
+                handle.trigger_remote_update(req);
+            }
+            "cancel_remote_update" => {
+                handle.cancel_remote_update();
+            }
+            other => return Err(format!("未知会话指令: {other}")),
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn send_input_event(&self, ev: InputEvent) {
+        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = g.as_ref() {
+            handle.send_input(ev);
+        }
+    }
+
+    pub fn poll_session_updates(&self, include_media: bool) -> Option<Value> {
+        let mut updates: Vec<Value> = Vec::new();
+        let mut file_events: Vec<Value> = Vec::new();
+        let mut terminal_events: Vec<Value> = Vec::new();
+        let mut portmap_rules = None;
+        let running;
+        {
+            let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = g.as_ref() {
+                running = handle.is_running();
+                while let Some(u) = handle.try_recv_update() {
+                    if let Ok(v) = serde_json::to_value(&u) {
+                        updates.push(v);
+                    }
+                    if matches!(u, SessionUpdate::Ended { .. }) {
+                        break;
+                    }
+                }
+                while let Some(ev) = handle.try_recv_file_event() {
+                    if let Ok(v) = serde_json::to_value(ev) {
+                        file_events.push(v);
+                    }
+                }
+                while let Some(ev) = handle.try_recv_terminal_event() {
+                    if let Ok(v) = serde_json::to_value(ev) {
+                        terminal_events.push(v);
+                    }
+                }
+                portmap_rules = handle.take_portmap_update();
+            } else {
+                running = false;
+            }
+        }
+        let clipboard_texts = drain_inbound_clipboard_texts();
+        let prev_running = self.last_session_running.swap(running, Ordering::AcqRel);
+        let running_changed = prev_running != running;
+        let emit_media = include_media || check_unreported_first_frame();
+
+        if !running_changed
+            && updates.is_empty()
+            && clipboard_texts.is_empty()
+            && file_events.is_empty()
+            && terminal_events.is_empty()
+            && portmap_rules.is_none()
+            && !emit_media
+        {
+            return None;
+        }
+
+        let mut out = serde_json::Map::with_capacity(7);
+        out.insert("running".to_string(), Value::Bool(running));
+        if !updates.is_empty() {
+            out.insert("updates".to_string(), Value::Array(updates));
+        }
+        if !clipboard_texts.is_empty() {
+            out.insert(
+                "clipboardTexts".to_string(),
+                serde_json::to_value(clipboard_texts).unwrap_or(Value::Null),
+            );
+        }
+        if !file_events.is_empty() {
+            out.insert("fileEvents".to_string(), Value::Array(file_events));
+        }
+        if !terminal_events.is_empty() {
+            out.insert("terminalEvents".to_string(), Value::Array(terminal_events));
+        }
+        if let Some(rules) = portmap_rules {
+            out.insert(
+                "portmapRules".to_string(),
+                serde_json::to_value(rules).unwrap_or(Value::Null),
+            );
+        }
+        if emit_media {
+            out.insert(
+                "media".to_string(),
+                serde_json::to_value(media_diagnostics()).unwrap_or(Value::Null),
+            );
+        }
+        Some(Value::Object(out))
+    }
+
+    pub fn push_clipboard_local(&self, text: String) {
+        push_local_clipboard_text(text);
+    }
+
+    pub fn push_ime_silent(&self, text: String) {
+        push_silent_ime_text(text);
+    }
+
+    fn map_tool_error(raw: String, fallback_code: &str) -> UiError {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("tool.forbidden")
+            || raw.contains("已禁用")
+            || raw.contains("禁止")
+            || raw.contains("权限")
+        {
+            resolve_ui_error(
+                codes::TOOL_FORBIDDEN,
+                ErrorPlatform::Android,
+                &[],
+                None,
+                Some(raw),
+            )
+        } else {
+            resolve_ui_error(fallback_code, ErrorPlatform::Android, &[], None, Some(raw))
+        }
+    }
+
+    pub fn tool_call(&self, req: &Value) -> Result<Value, UiError> {
+        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+        let handle = g.as_ref().ok_or_else(|| {
+            resolve_ui_error(
+                codes::SESSION_NOT_FOUND,
+                ErrorPlatform::Android,
+                &[],
+                None,
+                Some("请先建立远控会话".to_string()),
+            )
+        })?;
+        let tools = handle.tools();
+        let action = req["action"].as_str().unwrap_or("");
+        match action {
+            // ── File Transfer ──
+            "file_list_remote" => {
+                let path = req["path"].as_str().map(str::to_string);
+                tools
+                    .file_list_remote(path)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_FILE_TRANSFER_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "file_mkdir_remote" => {
+                let parent = req["parent"].as_str().unwrap_or("").to_string();
+                let name = req["name"].as_str().unwrap_or("").to_string();
+                tools
+                    .file_mkdir_remote(parent, name)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_FILE_TRANSFER_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "file_delete_remote" => {
+                let path = req["path"].as_str().unwrap_or("").to_string();
+                tools
+                    .file_delete_remote(path)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_FILE_TRANSFER_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "file_rename_remote" => {
+                let path = req["path"].as_str().unwrap_or("").to_string();
+                let new_name = req["newName"].as_str().unwrap_or("").to_string();
+                tools
+                    .file_rename_remote(path, new_name)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_FILE_TRANSFER_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "file_upload" => {
+                let local_path = req["localPath"].as_str().unwrap_or("");
+                let remote_dir = req["remoteDir"].as_str().unwrap_or("");
+                let id = tools
+                    .file_upload(local_path, remote_dir)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_FILE_TRANSFER_FAILED))?;
+                Ok(json!({ "id": id }))
+            }
+            "file_download" => {
+                let remote_path = req["remotePath"].as_str().unwrap_or("");
+                let local_dir = req["localDir"].as_str().unwrap_or("");
+                let id = tools
+                    .file_download(remote_path, local_dir)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_FILE_TRANSFER_FAILED))?;
+                Ok(json!({ "id": id }))
+            }
+            "file_cancel" => {
+                let id = req["id"].as_u64().unwrap_or(0);
+                tools
+                    .file_cancel(id)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_FILE_TRANSFER_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "file_list_transfers" => Ok(json!({ "transfers": tools.file_list_transfers() })),
+            "file_clear_finished" => {
+                tools
+                    .file_clear_finished()
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_FILE_TRANSFER_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "file_remove_transfer" => {
+                let id = req["id"].as_u64().unwrap_or(0);
+                tools
+                    .file_remove_transfer(id)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_FILE_TRANSFER_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "file_poll_events" => {
+                let mut events = Vec::new();
+                while let Some(ev) = handle.try_recv_file_event() {
+                    if let Ok(v) = serde_json::to_value(ev) {
+                        events.push(v);
+                    }
+                }
+                Ok(json!({ "events": events }))
+            }
+
+            // ── Terminal ──
+            "terminal_list" => {
+                tools
+                    .terminal_list()
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "terminal_open" => {
+                let cols = req["cols"].as_u64().unwrap_or(80) as u16;
+                let rows = req["rows"].as_u64().unwrap_or(24) as u16;
+                let name = req["name"].as_str().map(str::to_string);
+                let attach = req["attach"].as_bool().unwrap_or(true);
+                let id = tools
+                    .terminal_open_with_options(cols, rows, name, attach)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "termId": id }))
+            }
+            "terminal_attach" => {
+                let term_id = req["termId"].as_u64().unwrap_or(0) as u32;
+                let cols = req["cols"].as_u64().unwrap_or(80) as u16;
+                let rows = req["rows"].as_u64().unwrap_or(24) as u16;
+                tools
+                    .terminal_attach(term_id, cols, rows)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "terminal_detach" => {
+                let term_id = req["termId"].as_u64().unwrap_or(0) as u32;
+                tools
+                    .terminal_detach(term_id)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "terminal_rename" => {
+                let term_id = req["termId"].as_u64().unwrap_or(0) as u32;
+                let name = req["name"].as_str().unwrap_or("");
+                tools
+                    .terminal_rename(term_id, name)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "terminal_input" => {
+                let term_id = req["termId"].as_u64().unwrap_or(0) as u32;
+                let b64 = req["dataBase64"].as_str().unwrap_or("");
+                use base64::Engine as _;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| {
+                        resolve_ui_error(
+                            codes::VALIDATION_INVALID_INPUT,
+                            ErrorPlatform::Android,
+                            &[],
+                            None,
+                            Some(format!("无效终端输入编码: {e}")),
+                        )
+                    })?;
+                tools
+                    .terminal_input(term_id, &bytes)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "terminal_resize" => {
+                let term_id = req["termId"].as_u64().unwrap_or(0) as u32;
+                let cols = req["cols"].as_u64().unwrap_or(80) as u16;
+                let rows = req["rows"].as_u64().unwrap_or(24) as u16;
+                tools
+                    .terminal_resize(term_id, cols, rows)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "terminal_close" => {
+                let term_id = req["termId"].as_u64().unwrap_or(0) as u32;
+                tools
+                    .terminal_close(term_id)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "terminal_poll_events" => {
+                let mut events = Vec::new();
+                while let Some(ev) = handle.try_recv_terminal_event() {
+                    if let Ok(v) = serde_json::to_value(ev) {
+                        events.push(v);
+                    }
+                }
+                Ok(json!({ "events": events }))
+            }
+
+            // ── PortMap ──
+            "portmap_list" => Ok(json!({ "rules": tools.portmap_list() })),
+            "portmap_add" => {
+                let name = req["name"].as_str().unwrap_or("").to_string();
+                let local_port = req["localPort"].as_u64().unwrap_or(0) as u16;
+                let target_addr = req["targetAddr"]
+                    .as_str()
+                    .unwrap_or("127.0.0.1")
+                    .to_string();
+                let target_port = req["targetPort"].as_u64().unwrap_or(0) as u16;
+                let (rule, all) = tools
+                    .portmap_add(name, local_port, target_addr, target_port)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_PORTMAP_BIND_FAILED))?;
+                Ok(json!({ "rule": rule, "rules": all }))
+            }
+            "portmap_toggle" => {
+                let id = req["id"].as_u64().unwrap_or(0);
+                let enabled = req["enabled"].as_bool().unwrap_or(true);
+                let (rule, all) = tools
+                    .portmap_toggle(id, enabled)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_PORTMAP_BIND_FAILED))?;
+                Ok(json!({ "rule": rule, "rules": all }))
+            }
+            "portmap_delete" => {
+                let id = req["id"].as_u64().unwrap_or(0);
+                let all = tools
+                    .portmap_delete(id)
+                    .map_err(|e| Self::map_tool_error(e, codes::TOOL_PORTMAP_BIND_FAILED))?;
+                Ok(json!({ "rules": all }))
+            }
+            "portmap_poll_updates" => {
+                let update = handle.take_portmap_update();
+                Ok(json!({ "rules": update }))
+            }
+            other => Err(resolve_ui_error(
+                codes::VALIDATION_INVALID_INPUT,
+                ErrorPlatform::Android,
+                &[],
+                None,
+                Some(format!("未知工具命令: {other}")),
+            )),
+        }
+    }
+}
+
+pub fn decode_mouse_button(code: i32) -> Option<MouseButton> {
+    match code {
+        0 => Some(MouseButton::Left),
+        1 => Some(MouseButton::Right),
+        2 => Some(MouseButton::Middle),
+        3 => Some(MouseButton::X1),
+        4 => Some(MouseButton::X2),
+        _ => None,
+    }
+}

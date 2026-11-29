@@ -16,9 +16,6 @@ use rc_render::Renderer;
 use rc_types::Error;
 use rc_types::{CpuFrame, FrameKind, PixelFormat, Result, Timestamp};
 
-#[cfg(target_os = "android")]
-use crate::annexb::{inspect_annexb, inspect_hevc_annexb};
-
 fn default_h264_codec() -> String {
     "h264".to_string()
 }
@@ -63,8 +60,8 @@ static DIAG_CODEC_NAME: OnceLock<Mutex<String>> = OnceLock::new();
 static DIAG_HARDWARE: AtomicBool = AtomicBool::new(false);
 static DIAG_LOW_LATENCY: AtomicBool = AtomicBool::new(false);
 static DIAG_DECODED: AtomicU64 = AtomicU64::new(0);
-static DIAG_RENDERED: AtomicU64 = AtomicU64::new(0);
-static DIAG_DROPPED: AtomicU64 = AtomicU64::new(0);
+pub(super) static DIAG_RENDERED: AtomicU64 = AtomicU64::new(0);
+pub(super) static DIAG_DROPPED: AtomicU64 = AtomicU64::new(0);
 static FIRST_FRAME_REPORTED: AtomicBool = AtomicBool::new(false);
 static FORCE_KEYFRAME: AtomicBool = AtomicBool::new(false);
 static PREFER_HARDWARE_DECODE: AtomicBool = AtomicBool::new(true);
@@ -137,13 +134,20 @@ pub fn supports_hardware_hevc() -> bool {
 }
 
 pub fn probed_decode_capabilities() -> Vec<CodecCapability> {
-    let candidates = get_codec_candidates();
+    probed_decode_capabilities_for(&get_codec_candidates(), prefer_hardware_decode())
+}
+
+pub(crate) fn probed_decode_capabilities_for(
+    candidates: &[CodecCandidate],
+    prefer_hw: bool,
+) -> Vec<CodecCapability> {
     let mut caps = Vec::new();
 
     for target_codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
         let best = candidates
             .iter()
             .filter(|c| Codec::parse_lossy(&c.codec) == Some(target_codec))
+            .filter(|c| prefer_hw || !c.hardware)
             .max_by_key(|c| {
                 (
                     c.hardware,
@@ -156,8 +160,8 @@ pub fn probed_decode_capabilities() -> Vec<CodecCapability> {
             continue;
         };
 
-        // Only advertise AV1 / HEVC to the remote host when hardware acceleration is available.
-        if target_codec != Codec::H264 && !cand.hardware {
+        // Only advertise AV1 / HEVC to the remote host when hardware acceleration is available and enabled.
+        if target_codec != Codec::H264 && (!prefer_hw || !cand.hardware) {
             continue;
         }
 
@@ -168,7 +172,8 @@ pub fn probed_decode_capabilities() -> Vec<CodecCapability> {
             Codec::Hevc => 600_000_000,
             Codec::Av1 => 500_000_000,
         };
-        let latency_tier = if !cand.hardware {
+        let effective_hw = prefer_hw && cand.hardware;
+        let latency_tier = if !effective_hw {
             LatencyTier::Normal
         } else if cand.low_latency && target_codec != Codec::Av1 {
             LatencyTier::UltraLow
@@ -180,7 +185,7 @@ pub fn probed_decode_capabilities() -> Vec<CodecCapability> {
 
         caps.push(CodecCapability {
             codec: target_codec,
-            hardware: cand.hardware,
+            hardware: effective_hw,
             max_width: max_w,
             max_height: max_h,
             max_pixel_rate: default_rate,
@@ -193,13 +198,17 @@ pub fn probed_decode_capabilities() -> Vec<CodecCapability> {
     if !caps.iter().any(|c| c.codec == Codec::H264) {
         caps.push(CodecCapability {
             codec: Codec::H264,
-            hardware: true,
+            hardware: prefer_hw,
             max_width: 3840,
             max_height: 2160,
             max_pixel_rate: 280_000_000,
             screen_content_tools: false,
             chroma: ChromaSubsampling::Yuv420,
-            latency_tier: LatencyTier::UltraLow,
+            latency_tier: if prefer_hw {
+                LatencyTier::UltraLow
+            } else {
+                LatencyTier::Normal
+            },
         });
     }
 
@@ -271,7 +280,7 @@ fn set_diag_codec(stream_codec: &str, name: String, hardware: bool, low_latency:
 }
 
 #[cfg(target_os = "android")]
-mod sys {
+pub(super) mod sys {
     use std::ffi::{c_char, c_void};
 
     #[repr(C)]
@@ -359,9 +368,15 @@ mod sys {
         ) -> i32;
         pub fn AMediaCodec_getName(codec: *mut AMediaCodec, out_name: *mut *mut c_char) -> i32;
         pub fn AMediaCodec_releaseName(codec: *mut AMediaCodec, name: *mut c_char);
+        pub fn AMediaCodec_getOutputFormat(codec: *mut AMediaCodec) -> *mut AMediaFormat;
 
         pub fn AMediaFormat_new() -> *mut AMediaFormat;
         pub fn AMediaFormat_delete(format: *mut AMediaFormat) -> i32;
+        pub fn AMediaFormat_getInt32(
+            format: *mut AMediaFormat,
+            name: *const c_char,
+            out: *mut i32,
+        ) -> bool;
         pub fn AMediaFormat_setString(
             format: *mut AMediaFormat,
             name: *const c_char,
@@ -442,177 +457,17 @@ pub fn has_attached_surface() -> bool {
     false
 }
 
-/// Dedicated background output drainer for `AMediaCodec`.
-/// Immediately releases the newest decoded frame onto `ANativeWindow` as soon as hardware
-/// decoding completes, preventing 1-frame pipeline lag and stranded final frames on static screens,
-/// while sleeping at 0% CPU when idle and joining cleanly before `flush`/`stop`/`delete`.
+mod stream;
 #[cfg(target_os = "android")]
-struct CodecOutputDrainer {
-    stop: Arc<AtomicBool>,
-    wake: Arc<(Mutex<u64>, Condvar)>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(target_os = "android")]
-impl CodecOutputDrainer {
-    fn spawn(codec: *mut sys::AMediaCodec) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
-        let stop_bg = Arc::clone(&stop);
-        let wake_bg = Arc::clone(&wake);
-        let codec_addr = codec as usize;
-
-        let handle = std::thread::Builder::new()
-            .name("rc-avc-drain".to_string())
-            .spawn(move || {
-                let codec_ptr = codec_addr as *mut sys::AMediaCodec;
-                let mut seen_seq = 0u64;
-                let mut idle_polls_left = 0u32;
-                let mut info = sys::AMediaCodecBufferInfo::default();
-
-                while !stop_bg.load(Ordering::Acquire) {
-                    if idle_polls_left == 0 {
-                        let (lock, cvar) = &*wake_bg;
-                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let guard = cvar
-                            .wait_while(guard, |seq| {
-                                *seq == seen_seq && !stop_bg.load(Ordering::Acquire)
-                            })
-                            .unwrap_or_else(|e| e.into_inner());
-                        if stop_bg.load(Ordering::Acquire) {
-                            break;
-                        }
-                        seen_seq = *guard;
-                        idle_polls_left = 20; // ~60ms active drain window after last queued input
-                    }
-
-                    let idx = unsafe {
-                        sys::AMediaCodec_dequeueOutputBuffer(codec_ptr, &mut info, 3_000)
-                    };
-                    if idx >= 0 {
-                        let mut newest_idx: Option<usize> = None;
-                        let mut dropped = 0u64;
-
-                        if info.size > 0 {
-                            newest_idx = Some(idx as usize);
-                        } else {
-                            unsafe {
-                                let _ = sys::AMediaCodec_releaseOutputBuffer(
-                                    codec_ptr,
-                                    idx as usize,
-                                    false,
-                                );
-                            }
-                        }
-
-                        // Drain any additional ready buffers non-blockingly so only the freshest frame renders
-                        loop {
-                            let next_idx = unsafe {
-                                sys::AMediaCodec_dequeueOutputBuffer(codec_ptr, &mut info, 0)
-                            };
-                            if next_idx >= 0 {
-                                let u_idx = next_idx as usize;
-                                if info.size > 0 {
-                                    if let Some(prev) = newest_idx.replace(u_idx) {
-                                        unsafe {
-                                            let _ = sys::AMediaCodec_releaseOutputBuffer(
-                                                codec_ptr, prev, false,
-                                            );
-                                        }
-                                        dropped += 1;
-                                    }
-                                } else {
-                                    unsafe {
-                                        let _ = sys::AMediaCodec_releaseOutputBuffer(
-                                            codec_ptr, u_idx, false,
-                                        );
-                                    }
-                                }
-                            } else if next_idx == sys::AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
-                                || next_idx == sys::AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
-                            {
-                                continue;
-                            } else {
-                                break;
-                            }
-                        }
-
-                        if dropped > 0 {
-                            DIAG_DROPPED.fetch_add(dropped, Ordering::Relaxed);
-                        }
-                        if let Some(render_idx) = newest_idx {
-                            unsafe {
-                                let _ = sys::AMediaCodec_releaseOutputBuffer(
-                                    codec_ptr, render_idx, true,
-                                );
-                            }
-                            DIAG_RENDERED.fetch_add(1, Ordering::Release);
-                        }
-
-                        let cur_seq = *wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
-                        if cur_seq != seen_seq {
-                            seen_seq = cur_seq;
-                            idle_polls_left = 20;
-                        } else {
-                            idle_polls_left = idle_polls_left.max(6);
-                        }
-                    } else if idx == sys::AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
-                        || idx == sys::AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
-                    {
-                        continue;
-                    } else {
-                        let cur_seq = *wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
-                        if cur_seq != seen_seq {
-                            seen_seq = cur_seq;
-                            idle_polls_left = 20;
-                        } else {
-                            idle_polls_left = idle_polls_left.saturating_sub(1);
-                        }
-                    }
-                }
-            })
-            .ok();
-
-        Self { stop, wake, handle }
-    }
-
-    #[inline]
-    fn notify_input_queued(&self) {
-        let (lock, cvar) = &*self.wake;
-        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *seq = seq.wrapping_add(1);
-        drop(seq);
-        cvar.notify_one();
-    }
-
-    fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.wake.1.notify_all();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-#[cfg(target_os = "android")]
-impl Drop for CodecOutputDrainer {
-    fn drop(&mut self) {
-        self.stop_and_join();
-    }
-}
+use stream::{CodecOutputDrainer, DecoderStreamState};
 
 #[cfg(target_os = "android")]
 pub struct AndroidSurfaceDecoder {
-    width: u32,
-    height: u32,
-    codec_kind: Codec,
+    stream: DecoderStreamState,
     codec: *mut sys::AMediaCodec,
     drainer: Option<CodecOutputDrainer>,
     active_generation: u64,
     active_pref_gen: u64,
-    last_vps: Option<Vec<u8>>,
-    last_sps: Option<Vec<u8>>,
-    last_pps: Option<Vec<u8>>,
     needs_keyframe: bool,
     pts_counter: u64,
 }
@@ -625,16 +480,11 @@ impl AndroidSurfaceDecoder {
     pub fn new(width: u32, height: u32, codec_kind: Codec) -> Self {
         set_diag_stream_codec(codec_kind.as_str());
         Self {
-            width: width.max(2),
-            height: height.max(2),
-            codec_kind,
+            stream: DecoderStreamState::new(width, height, codec_kind),
             codec: std::ptr::null_mut(),
             drainer: None,
             active_generation: 0,
             active_pref_gen: DECODE_PREF_GEN.load(Ordering::Acquire),
-            last_vps: None,
-            last_sps: None,
-            last_pps: None,
             needs_keyframe: true,
             pts_counter: 0,
         }
@@ -662,7 +512,7 @@ impl AndroidSurfaceDecoder {
         use std::ffi::{CStr, CString};
 
         self.release_codec();
-        let mime_str = match self.codec_kind {
+        let mime_str = match self.stream.codec_kind {
             Codec::H264 => "video/avc",
             Codec::Hevc => "video/hevc",
             Codec::Av1 => "video/av01",
@@ -670,10 +520,10 @@ impl AndroidSurfaceDecoder {
         let mime = CString::new(mime_str).unwrap();
         let prefer_hw = prefer_hardware_decode();
         let mut candidates: Vec<CodecCandidate> =
-            select_decoder_candidates(self.codec_kind, &get_codec_candidates(), prefer_hw);
+            select_decoder_candidates(self.stream.codec_kind, &get_codec_candidates(), prefer_hw);
         if candidates.is_empty() {
             candidates.push(CodecCandidate {
-                codec: self.codec_kind.as_str().to_string(),
+                codec: self.stream.codec_kind.as_str().to_string(),
                 name: String::new(),
                 hardware: prefer_hw,
                 low_latency: prefer_hw,
@@ -682,7 +532,7 @@ impl AndroidSurfaceDecoder {
             });
         }
 
-        let mut last_err = format!("no compatible {} decoder", self.codec_kind.as_str());
+        let mut last_err = format!("no compatible {} decoder", self.stream.codec_kind.as_str());
         for cand in candidates {
             let mut try_modes = Vec::new();
             if cand.low_latency {
@@ -717,17 +567,17 @@ impl AndroidSurfaceDecoder {
                     let k_max_w = CString::new("max-width").unwrap();
                     let k_max_h = CString::new("max-height").unwrap();
                     sys::AMediaFormat_setString(fmt, k_mime.as_ptr(), mime.as_ptr());
-                    sys::AMediaFormat_setInt32(fmt, k_w.as_ptr(), self.width as i32);
-                    sys::AMediaFormat_setInt32(fmt, k_h.as_ptr(), self.height as i32);
+                    sys::AMediaFormat_setInt32(fmt, k_w.as_ptr(), self.stream.width as i32);
+                    sys::AMediaFormat_setInt32(fmt, k_h.as_ptr(), self.stream.height as i32);
                     sys::AMediaFormat_setInt32(
                         fmt,
                         k_max_w.as_ptr(),
-                        self.width.max(cand.max_width).max(3840) as i32,
+                        self.stream.width.max(cand.max_width).max(3840) as i32,
                     );
                     sys::AMediaFormat_setInt32(
                         fmt,
                         k_max_h.as_ptr(),
-                        self.height.max(cand.max_height).max(2160) as i32,
+                        self.stream.height.max(cand.max_height).max(2160) as i32,
                     );
                     if let Some(c0) = csd0 {
                         let k_csd0 = CString::new("csd-0").unwrap();
@@ -811,7 +661,7 @@ impl AndroidSurfaceDecoder {
                 self.drainer = Some(CodecOutputDrainer::spawn(codec));
                 self.active_pref_gen = DECODE_PREF_GEN.load(Ordering::Acquire);
                 set_diag_codec(
-                    self.codec_kind.as_str(),
+                    self.stream.codec_kind.as_str(),
                     actual_name,
                     cand.hardware,
                     low_lat,
@@ -833,8 +683,8 @@ impl AndroidSurfaceDecoder {
                 data: Vec::new(), // Zero heap allocation
             }),
             decode_done_ts,
-            width: self.width,
-            height: self.height,
+            width: self.stream.width,
+            height: self.stream.height,
         }
     }
 }
@@ -868,84 +718,19 @@ impl Decoder for AndroidSurfaceDecoder {
         kind: FrameKind,
         deadline_ts: Timestamp,
     ) -> Result<DecodeOutput> {
-        let mut is_idr = kind == FrameKind::Idr;
-        let mut h264_csd: Option<(Vec<u8>, Vec<u8>)> = None;
-        let mut hevc_csd0: Option<Vec<u8>> = None;
-        let mut csd_changed = false;
-
-        match self.codec_kind {
-            Codec::H264 => {
-                let info = inspect_annexb(data);
-                if !info.has_vcl && !info.has_csd() {
-                    self.needs_keyframe = true;
-                    return Ok(DecodeOutput::Nothing);
-                }
-                is_idr = is_idr || info.has_idr;
-                let sps_changed = info
-                    .sps
-                    .as_ref()
-                    .is_some_and(|s| self.last_sps.as_ref() != Some(s));
-                let pps_changed = info
-                    .pps
-                    .as_ref()
-                    .is_some_and(|p| self.last_pps.as_ref() != Some(p));
-                csd_changed = sps_changed || pps_changed;
-                if let Some(sps) = info.sps {
-                    self.last_sps = Some(sps);
-                }
-                if let Some(pps) = info.pps {
-                    self.last_pps = Some(pps);
-                }
-                if let (Some(sps), Some(pps)) = (self.last_sps.clone(), self.last_pps.clone()) {
-                    h264_csd = Some((sps, pps));
-                }
-            }
-            Codec::Hevc => {
-                let info = inspect_hevc_annexb(data);
-                if !info.has_vcl && !info.has_csd() {
-                    self.needs_keyframe = true;
-                    return Ok(DecodeOutput::Nothing);
-                }
-                is_idr = is_idr || info.has_idr;
-                let vps_changed = info
-                    .vps
-                    .as_ref()
-                    .is_some_and(|v| self.last_vps.as_ref() != Some(v));
-                let sps_changed = info
-                    .sps
-                    .as_ref()
-                    .is_some_and(|s| self.last_sps.as_ref() != Some(s));
-                let pps_changed = info
-                    .pps
-                    .as_ref()
-                    .is_some_and(|p| self.last_pps.as_ref() != Some(p));
-                csd_changed = vps_changed || sps_changed || pps_changed;
-                if let Some(vps) = info.vps {
-                    self.last_vps = Some(vps);
-                }
-                if let Some(sps) = info.sps {
-                    self.last_sps = Some(sps);
-                }
-                if let Some(pps) = info.pps {
-                    self.last_pps = Some(pps);
-                }
-                if let (Some(vps), Some(sps), Some(pps)) =
-                    (&self.last_vps, &self.last_sps, &self.last_pps)
-                {
-                    let mut combined = Vec::with_capacity(vps.len() + sps.len() + pps.len());
-                    combined.extend_from_slice(vps);
-                    combined.extend_from_slice(sps);
-                    combined.extend_from_slice(pps);
-                    hevc_csd0 = Some(combined);
-                }
-            }
-            Codec::Av1 => {
-                if data.is_empty() {
-                    self.needs_keyframe = true;
-                    return Ok(DecodeOutput::Nothing);
-                }
-            }
+        if let Some(ref d) = self.drainer {
+            self.stream.apply_output_format_packed(d.take_output_size());
         }
+
+        let parsed = self.stream.inspect_packet(data, kind);
+        if !parsed.has_payload {
+            self.needs_keyframe = true;
+            return Ok(DecodeOutput::Nothing);
+        }
+        let is_idr = parsed.is_idr;
+        let h264_csd = parsed.h264_csd;
+        let hevc_csd0 = parsed.hevc_csd0;
+        let csd_changed = parsed.csd_changed;
 
         if FORCE_KEYFRAME.swap(false, Ordering::AcqRel) {
             self.needs_keyframe = true;
@@ -986,7 +771,7 @@ impl Decoder for AndroidSurfaceDecoder {
         }
 
         if self.codec.is_null() || (is_idr && csd_changed) {
-            match self.codec_kind {
+            match self.stream.codec_kind {
                 Codec::H264 => {
                     if let Some((sps, pps)) = h264_csd.as_ref() {
                         if let Err(err) = self.configure_codec(window_ptr, Some(sps), Some(pps)) {
@@ -1160,80 +945,10 @@ impl Renderer for AndroidSurfaceRenderer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_candidates() -> Vec<CodecCandidate> {
-        vec![
-            CodecCandidate {
-                codec: "hevc".to_string(),
-                name: "c2.android.hevc.decoder".to_string(),
-                hardware: false,
-                low_latency: false,
-                max_width: 4096,
-                max_height: 4096,
-            },
-            CodecCandidate {
-                codec: "hevc".to_string(),
-                name: "c2.qti.hevc.decoder".to_string(),
-                hardware: true,
-                low_latency: false,
-                max_width: 4096,
-                max_height: 2176,
-            },
-            CodecCandidate {
-                codec: "hevc".to_string(),
-                name: "c2.qti.hevc.decoder.low_latency".to_string(),
-                hardware: true,
-                low_latency: true,
-                max_width: 4096,
-                max_height: 2176,
-            },
-            CodecCandidate {
-                codec: "h264".to_string(),
-                name: "c2.qti.avc.decoder.low_latency".to_string(),
-                hardware: true,
-                low_latency: true,
-                max_width: 4096,
-                max_height: 2176,
-            },
-        ]
-    }
-
-    #[test]
-    fn select_decoder_candidates_prefers_hw_with_sw_fallback() {
-        let selected = select_decoder_candidates(Codec::Hevc, &sample_candidates(), true);
-        let names: Vec<&str> = selected.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "c2.qti.hevc.decoder.low_latency",
-                "c2.qti.hevc.decoder",
-                "c2.android.hevc.decoder",
-            ]
-        );
-    }
-
-    #[test]
-    fn select_decoder_candidates_forces_sw_only_when_preferred() {
-        let selected = select_decoder_candidates(Codec::Hevc, &sample_candidates(), false);
-        let names: Vec<&str> = selected.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["c2.android.hevc.decoder"]);
-
-        // If a codec only has hardware decoders on this device, falls back rather than returning empty.
-        let h264_fallback = select_decoder_candidates(Codec::H264, &sample_candidates(), false);
-        assert_eq!(h264_fallback.len(), 1);
-        assert_eq!(h264_fallback[0].name, "c2.qti.avc.decoder.low_latency");
-    }
-
-    #[test]
-    fn set_prefer_hardware_decode_updates_flag_and_generation() {
-        set_prefer_hardware_decode(true);
-        let g1 = DECODE_PREF_GEN.load(Ordering::Acquire);
-        set_prefer_hardware_decode(false);
-        assert!(!prefer_hardware_decode());
-        assert!(DECODE_PREF_GEN.load(Ordering::Acquire) > g1);
-        set_prefer_hardware_decode(true);
-        assert!(prefer_hardware_decode());
-    }
+pub(crate) fn media_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+#[cfg(test)]
+mod tests;
