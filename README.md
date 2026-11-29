@@ -4,7 +4,7 @@ RabbitControl 的 Android NDK / JNI 原生媒体与平台运行时桥接库（`l
 
 ## 仓库职责
 
-- **JNI 运行时桥接 (`src/lib.rs`, `src/runtime.rs`, `src/account.rs`)**：向 Kotlin 侧 `io.rabbitcontrol.android.session.Core` 暴露生命周期、账号、信令、会话及工具（文件/终端/端口映射）接口。
+- **JNI 运行时桥接 (`src/lib.rs`, `src/runtime.rs`, `src/account.rs`)**：向 Kotlin 侧 `com.rabbitcontrol.android.session.Core` 暴露生命周期、账号、信令、会话及工具（文件/终端/端口映射）接口。
 - **Android 硬件媒体桥接 (`src/ndk_media.rs`, `src/ndk_audio.rs`, `src/annexb.rs`, `src/host_android.rs`)**：MediaCodec 硬解零拷贝 Surface 渲染、AAudio/Oboe 音频、Host 采集/编码与无障碍输入事件桥接。
 - **平台能力注入 (`src/platform_android.rs`)**：剪贴板同步、静默输入法与端侧运行时钩子。
 - **ABI v2 契约**：保持 `[lib] name = "rabbitcontrol_android"`（产生产物 `librabbitcontrol_android.so`）及 ABI v2 JNI/JSON 签名兼容，支持已发布 APK 离线热更新原生内核。

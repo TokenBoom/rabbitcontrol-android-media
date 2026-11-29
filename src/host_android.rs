@@ -330,25 +330,13 @@ impl Encoder for AndroidPassthroughEncoder {
     }
 }
 
-fn pixels_to_wheel_lines(px: i16) -> i16 {
-    if px == 0 {
-        return 0;
-    }
-    let scaled = px / 12;
-    if scaled != 0 {
-        scaled
-    } else if px > 0 {
-        1
+fn pixel_delta_to_lines(px: i16) -> i16 {
+    let rounded = ((px as f32) / 24.0).round() as i16;
+    if rounded != 0 {
+        rounded
     } else {
-        -1
+        px.signum()
     }
-}
-
-fn push_input_cmd(q: &mut VecDeque<HostInputCommand>, cmd: HostInputCommand) {
-    while q.len() >= MAX_INPUT_QUEUE {
-        q.pop_front();
-    }
-    q.push_back(cmd);
 }
 
 pub struct AndroidInputInjector;
@@ -356,11 +344,15 @@ pub struct AndroidInputInjector;
 impl InputInjector for AndroidInputInjector {
     fn inject(&mut self, events: &[InputEvent]) -> Result<()> {
         let mut q = input_events().lock().unwrap_or_else(|e| e.into_inner());
+        let mut push_cmd = |cmd: HostInputCommand| {
+            while q.len() >= MAX_INPUT_QUEUE {
+                q.pop_front();
+            }
+            q.push_back(cmd);
+        };
         for ev in events {
             match *ev {
-                InputEvent::MouseMove { x, y } => {
-                    push_input_cmd(&mut q, HostInputCommand::MouseMove { x, y });
-                }
+                InputEvent::MouseMove { x, y } => push_cmd(HostInputCommand::MouseMove { x, y }),
                 InputEvent::MouseButton { button, pressed } => {
                     let code = match button {
                         MouseButton::Left => 0,
@@ -369,51 +361,38 @@ impl InputInjector for AndroidInputInjector {
                         MouseButton::X1 => 3,
                         MouseButton::X2 => 4,
                     };
-                    push_input_cmd(
-                        &mut q,
-                        HostInputCommand::MouseButton {
-                            button: code,
-                            pressed,
-                        },
-                    );
+                    push_cmd(HostInputCommand::MouseButton {
+                        button: code,
+                        pressed,
+                    });
                 }
                 InputEvent::MouseWheel { delta, horizontal } => {
-                    push_input_cmd(&mut q, HostInputCommand::MouseWheel { delta, horizontal });
+                    push_cmd(HostInputCommand::MouseWheel { delta, horizontal });
                 }
                 InputEvent::MouseWheelPixel { dx, dy } => {
                     if dy != 0 {
-                        push_input_cmd(
-                            &mut q,
-                            HostInputCommand::MouseWheel {
-                                delta: pixels_to_wheel_lines(dy),
-                                horizontal: false,
-                            },
-                        );
+                        push_cmd(HostInputCommand::MouseWheel {
+                            delta: pixel_delta_to_lines(dy),
+                            horizontal: false,
+                        });
                     }
                     if dx != 0 {
-                        push_input_cmd(
-                            &mut q,
-                            HostInputCommand::MouseWheel {
-                                delta: pixels_to_wheel_lines(dx.saturating_neg()),
-                                horizontal: true,
-                            },
-                        );
+                        // MouseWheelPixel `dx > 0` scrolls left, whereas MouseWheel horizontal `delta > 0` scrolls right.
+                        push_cmd(HostInputCommand::MouseWheel {
+                            delta: pixel_delta_to_lines(dx.saturating_neg()),
+                            horizontal: true,
+                        });
                     }
                 }
                 InputEvent::Key {
                     scancode,
                     pressed,
                     modifiers,
-                } => {
-                    push_input_cmd(
-                        &mut q,
-                        HostInputCommand::Key {
-                            scancode,
-                            pressed,
-                            modifiers,
-                        },
-                    );
-                }
+                } => push_cmd(HostInputCommand::Key {
+                    scancode,
+                    pressed,
+                    modifiers,
+                }),
                 InputEvent::Sync => {}
             }
         }
@@ -427,8 +406,11 @@ impl InputInjector for AndroidInputInjector {
 mod tests {
     use super::*;
 
+    static TEST_QUEUE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn host_capture_and_passthrough_encode_roundtrip() {
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_host_queues();
         let cfg = PipelineConfig {
             resolution: Resolution::new(1080, 2400),
@@ -470,6 +452,7 @@ mod tests {
 
     #[test]
     fn host_input_injector_enqueues_events() {
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_host_queues();
         let mut inj = AndroidInputInjector;
         inj.inject(&[
@@ -497,22 +480,22 @@ mod tests {
     }
 
     #[test]
-    fn host_input_injector_maps_pixel_wheel_events() {
+    fn host_input_injector_maps_mouse_wheel_pixel_events() {
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_host_queues();
         let mut inj = AndroidInputInjector;
         inj.inject(&[
-            InputEvent::MouseWheelPixel { dx: 0, dy: 0 },
-            InputEvent::MouseWheelPixel { dx: 0, dy: 36 },
-            InputEvent::MouseWheelPixel { dx: 24, dy: -3 },
-            InputEvent::MouseWheelPixel { dx: -3, dy: 0 },
+            InputEvent::MouseWheelPixel { dx: 0, dy: -48 },
+            InputEvent::MouseWheelPixel { dx: 12, dy: 0 },
+            InputEvent::MouseWheelPixel { dx: -48, dy: 5 },
         ])
-        .expect("inject pixel wheel ok");
+        .expect("inject ok");
         let drained = drain_host_input_events();
         assert_eq!(drained.len(), 4);
         assert!(matches!(
             drained[0],
             HostInputCommand::MouseWheel {
-                delta: 3,
+                delta: -2,
                 horizontal: false
             }
         ));
@@ -520,20 +503,20 @@ mod tests {
             drained[1],
             HostInputCommand::MouseWheel {
                 delta: -1,
-                horizontal: false
+                horizontal: true
             }
         ));
         assert!(matches!(
             drained[2],
             HostInputCommand::MouseWheel {
-                delta: -2,
-                horizontal: true
+                delta: 1,
+                horizontal: false
             }
         ));
         assert!(matches!(
             drained[3],
             HostInputCommand::MouseWheel {
-                delta: 1,
+                delta: 2,
                 horizontal: true
             }
         ));

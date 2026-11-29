@@ -24,7 +24,7 @@ on:
       min_app_version:
         description: "Minimum compatible Android app version"
         required: false
-        default: "0.2.2"
+        default: "0.2.5"
         type: string
       release_notes:
         description: "Release notes for this core update"
@@ -158,7 +158,7 @@ jobs:
               expected_platforms = parse_expected_platforms(os.environ.get("PAYLOAD_EXPECTED_PLATFORMS_JSON", ""))
               core_ver = (os.environ.get("PAYLOAD_VERSION") or os.environ.get("PAYLOAD_CORE_VERSION") or "").strip()
               abi_ver = os.environ.get("PAYLOAD_ABI_VERSION", "").strip() or "2"
-              min_app = os.environ.get("PAYLOAD_MIN_APP_VERSION", "").strip() or "0.2.2"
+              min_app = os.environ.get("PAYLOAD_MIN_APP_VERSION", "").strip() or "0.2.5"
               notes = os.environ.get("PAYLOAD_RELEASE_NOTES", "")
               local_release_tag = ""
           elif event_name == "workflow_dispatch":
@@ -172,7 +172,7 @@ jobs:
                       fail(f"Invalid release_tag format: {local_release_tag!r}")
               core_ver = core_tag[1:] if core_tag else ""
               abi_ver = os.environ.get("INPUT_ABI_VERSION", "").strip() or "2"
-              min_app = os.environ.get("INPUT_MIN_APP_VERSION", "").strip() or "0.2.2"
+              min_app = os.environ.get("INPUT_MIN_APP_VERSION", "").strip() or "0.2.5"
               notes = os.environ.get("INPUT_RELEASE_NOTES", "")
               core_repo = "TokenBoom/rabbitcontrol-core"
               core_commit = ""
@@ -186,7 +186,7 @@ jobs:
               core_tag = ""
               core_ver = ""
               abi_ver = "2"
-              min_app = "0.2.2"
+              min_app = "0.2.5"
               notes = ""
               core_repo = "TokenBoom/rabbitcontrol-core"
               core_commit = ""

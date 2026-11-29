@@ -10,12 +10,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rc_client_core::app_prefs::ConnectionMode;
+use rc_client_core::app_prefs::{ConnectionMode, DEFAULT_BITRATE_BPS, DEFAULT_FPS};
 use rc_client_core::auth_client::{
     save_auth_session, AuthHttpClient, AuthSessionManager, StoredAuthSession,
 };
 use rc_client_core::cert_manager::{CertManager, RcOwnerTicketVerifier};
-use rc_client_core::config_paths::acquire_file_lock;
+use rc_client_core::codec_selector::{
+    cached_or_platform_decode_caps, default_hardware_caps_cache_path, save_hardware_caps_cache,
+    trigger_default_hardware_caps_probe, HardwareCapsCacheEntry, HardwareCapsCacheKey,
+};
+use rc_client_core::config_paths::{acquire_file_lock, ENV_CONFIG_DIR};
 use rc_client_core::display_ctrl::{DisplayControlMsg, StreamCodec};
 use rc_client_core::host_bridge::{
     generate_temp_code, HostHandle, UiHostConfig, DEFAULT_HOST_PORT,
@@ -32,7 +36,7 @@ use rc_client_core::session_bridge::{
 };
 use rc_client_core::signal_client::{
     ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent, SignalClientHandle,
-    SignalClientOptions,
+    SignalClientOptions, TokenProvider, TokenRefresher,
 };
 use rc_client_core::ui_error::{
     classify_host_error, classify_signal_error, codes, resolve_ui_error, ErrorPlatform,
@@ -157,6 +161,39 @@ fn resolve_device_key(provided: Option<&str>, fallback_pubkey: &str) -> String {
     fallback_pubkey.to_string()
 }
 
+fn configure_rc_config_dir(files_dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(files_dir);
+    let already_set =
+        std::env::var_os(ENV_CONFIG_DIR).is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !already_set {
+        std::env::set_var(ENV_CONFIG_DIR, files_dir);
+    }
+}
+
+/// Persists Android's already-probed MediaCodec capabilities to `hardware-caps-cache.json`
+/// under `files_dir` and warms `rc_client_core::codec_selector`'s process store before any
+/// session connects, preventing cold-start sessions from falling back to H.264-only when
+/// `platform_supports_hevc()` (host-encode gate) returns `false`.
+fn warm_hardware_caps_cache(files_dir: &std::path::Path) {
+    configure_rc_config_dir(files_dir);
+    let enc = rc_pipeline::platform_encode_capabilities();
+    let dec = rc_pipeline::platform_decode_capabilities();
+    let refinement = rc_pipeline::platform_refinement_capability();
+    let entry = HardwareCapsCacheEntry::new(
+        HardwareCapsCacheKey::current_default(),
+        enc,
+        dec.clone(),
+        refinement,
+    );
+    let cache_path = default_hardware_caps_cache_path();
+    let _ = save_hardware_caps_cache(&cache_path, &entry);
+    // Initializes `PROCESS_HW_CAPS_STORE` synchronously from the freshly written cache file,
+    // or triggers an async refresh if the store was already populated earlier with stale caps.
+    if cached_or_platform_decode_caps(true) != dec {
+        let _ = trigger_default_hardware_caps_probe();
+    }
+}
+
 pub fn init_runtime(
     files_dir: PathBuf,
     device_name: String,
@@ -164,7 +201,10 @@ pub fn init_runtime(
     codecs: Vec<CodecCandidate>,
 ) -> Result<Arc<AndroidRuntime>, UiError> {
     register_android_hooks();
-    set_codec_candidates(codecs);
+    if !codecs.is_empty() || RUNTIME.get().is_none() {
+        set_codec_candidates(codecs);
+    }
+    warm_hardware_caps_cache(&files_dir);
 
     if let Some(rt) = RUNTIME.get() {
         *rt.device_name.lock().unwrap_or_else(|e| e.into_inner()) = device_name;
@@ -236,6 +276,27 @@ fn resolve_connection_mode_and_relay(
     (mode, force_relay)
 }
 
+/// Resolves initial stream parameters for `open_session`:
+/// keeps `(0, 0)` when unspecified so the host retains its active display mode and auto-HiDPI,
+/// and applies `core v0.2.12` defaults (`60fps`, `14 Mbps`) unless explicitly overridden.
+fn resolve_initial_stream_params(
+    req_width: u32,
+    req_height: u32,
+    req_fps: u32,
+    req_bitrate_bps: u32,
+) -> (u32, u32, u32, u32) {
+    (
+        if req_width > 0 { req_width } else { 0 },
+        if req_height > 0 { req_height } else { 0 },
+        if req_fps > 0 { req_fps } else { DEFAULT_FPS },
+        if req_bitrate_bps > 0 {
+            req_bitrate_bps
+        } else {
+            DEFAULT_BITRATE_BPS
+        },
+    )
+}
+
 impl AndroidRuntime {
     pub fn cert_manager(&self) -> Arc<CertManager> {
         Arc::clone(&self.cert_mgr)
@@ -271,6 +332,30 @@ impl AndroidRuntime {
         self.signal_dirty.store(true, Ordering::Release);
     }
 
+    fn build_signal_client_options(
+        &self,
+        token_provider: Option<TokenProvider>,
+        token_refresher: Option<TokenRefresher>,
+    ) -> SignalClientOptions {
+        SignalClientOptions {
+            token_provider,
+            token_refresher,
+            device_pubkey: Some(self.cert_mgr.device_pubkey_hex()),
+            allow_remote_assist: self.host_allow_remote_assist.load(Ordering::Acquire),
+            allow_remote_control: Some(self.last_host_running.load(Ordering::Acquire)),
+            dynamic_lan_discovery: true,
+            upnp_enabled: self.upnp_enabled.load(Ordering::Acquire),
+        }
+    }
+
+    /// Synchronizes the active signal handle into any running `HostHandle`.
+    /// Callers MUST NOT hold `self.signal` when calling this to preserve lock ordering.
+    fn sync_host_signal_client(&self, signal: Option<Arc<SignalClientHandle>>) {
+        if let Some(host) = self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            host.set_signal_client(signal);
+        }
+    }
+
     pub fn ensure_signal_started(&self) {
         let cfg = self.auth.server_config();
         if !cfg.is_configured() {
@@ -283,98 +368,105 @@ impl AndroidRuntime {
             return;
         }
 
-        let mut sig_guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = sig_guard.as_ref() {
-            let st = existing.status();
-            if st.enabled
-                && st.server_host == cfg.server_host
-                && st.signal_port == cfg.signal_port
-                && st.relay_port == cfg.relay_port
-                && matches!(
-                    st.state,
-                    ServerConnectionState::Connected | ServerConnectionState::Connecting
-                )
-            {
-                return;
+        let mut active_sig: Option<Arc<SignalClientHandle>> = None;
+        let mut spawned = false;
+        {
+            let mut sig_guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = sig_guard.as_ref() {
+                let st = existing.status();
+                if st.enabled
+                    && st.server_host == cfg.server_host
+                    && st.signal_port == cfg.signal_port
+                    && st.relay_port == cfg.relay_port
+                    && matches!(
+                        st.state,
+                        ServerConnectionState::Connected | ServerConnectionState::Connecting
+                    )
+                {
+                    active_sig = Some(Arc::clone(existing));
+                }
+            }
+
+            if active_sig.is_none() {
+                if let Some(old) = sig_guard.take() {
+                    old.request_stop();
+                }
+
+                let preferred: Vec<SocketAddr> = cfg
+                    .signal_addr()
+                    .and_then(|s| s.parse::<SocketAddr>().ok())
+                    .into_iter()
+                    .collect();
+                let lan_addrs: Vec<String> = discover_local_lan_ipv4s(&preferred)
+                    .into_iter()
+                    .map(|ip| ip.to_string())
+                    .collect();
+
+                // Clone an Arc-backed token provider that queries the singleton runtime.
+                let token_provider: TokenProvider = Arc::new(|| {
+                    let rt = global_runtime().ok_or_else(|| "runtime uninitialized".to_string())?;
+                    rt.auth
+                        .ensure_valid_access_token()
+                        .map_err(|e| e.to_string())
+                });
+                let token_refresher: TokenRefresher = Arc::new(|failed_token: &str| {
+                    let rt = global_runtime().ok_or_else(|| "runtime uninitialized".to_string())?;
+                    rt.auth
+                        .refresh_after_unauthorized(failed_token)
+                        .map_err(|e| e.to_string())
+                });
+
+                let opts =
+                    self.build_signal_client_options(Some(token_provider), Some(token_refresher));
+
+                let events_tx = Arc::clone(&self.signal_events);
+                let snap_store = Arc::clone(&self.signal_snapshot);
+                let dirty_flag = Arc::clone(&self.signal_dirty);
+                let handle = Arc::new(SignalClientHandle::spawn_with_options(
+                    cfg,
+                    self.device_name(),
+                    lan_addrs,
+                    opts,
+                    move |snapshot| {
+                        *snap_store.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+                        dirty_flag.store(true, Ordering::Release);
+                        if snapshot.state == ServerConnectionState::Connected {
+                            if let Some(ref did) = snapshot.device_id {
+                                let did_bg = did.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("rc-cert-ensure".to_string())
+                                    .spawn(move || {
+                                        if let Some(rt) = global_runtime() {
+                                            let _ = rt.auth.ensure_device_cert(&did_bg);
+                                        }
+                                    });
+                            }
+                        }
+                        let mut q = events_tx.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.len() >= 128 {
+                            q.pop_front();
+                        }
+                        q.push_back(SignalUiEvent::Status(snapshot));
+                    },
+                ));
+                *sig_guard = Some(Arc::clone(&handle));
+                active_sig = Some(handle);
+                spawned = true;
             }
         }
-        if let Some(old) = sig_guard.take() {
-            old.request_stop();
+        if spawned {
+            self.signal_dirty.store(true, Ordering::Release);
         }
-
-        let preferred: Vec<SocketAddr> = cfg
-            .signal_addr()
-            .and_then(|s| s.parse::<SocketAddr>().ok())
-            .into_iter()
-            .collect();
-        let lan_addrs: Vec<String> = discover_local_lan_ipv4s(&preferred)
-            .into_iter()
-            .map(|ip| ip.to_string())
-            .collect();
-
-        // Clone an Arc-backed token provider that queries the singleton runtime.
-        let token_provider = Arc::new(|| {
-            let rt = global_runtime().ok_or_else(|| "runtime uninitialized".to_string())?;
-            rt.auth
-                .ensure_valid_access_token()
-                .map_err(|e| e.to_string())
-        });
-        let token_refresher = Arc::new(|failed_token: &str| {
-            let rt = global_runtime().ok_or_else(|| "runtime uninitialized".to_string())?;
-            rt.auth
-                .refresh_after_unauthorized(failed_token)
-                .map_err(|e| e.to_string())
-        });
-
-        let opts = SignalClientOptions {
-            token_provider: Some(token_provider),
-            token_refresher: Some(token_refresher),
-            device_pubkey: Some(self.cert_mgr.device_pubkey_hex()),
-            allow_remote_assist: self.host_allow_remote_assist.load(Ordering::Acquire),
-            allow_remote_control: Some(self.last_host_running.load(Ordering::Acquire)),
-            dynamic_lan_discovery: true,
-            upnp_enabled: self.upnp_enabled.load(Ordering::Acquire),
-        };
-
-        let events_tx = Arc::clone(&self.signal_events);
-        let snap_store = Arc::clone(&self.signal_snapshot);
-        let dirty_flag = Arc::clone(&self.signal_dirty);
-        let handle = SignalClientHandle::spawn_with_options(
-            cfg,
-            self.device_name(),
-            lan_addrs,
-            opts,
-            move |snapshot| {
-                *snap_store.lock().unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
-                dirty_flag.store(true, Ordering::Release);
-                if snapshot.state == ServerConnectionState::Connected {
-                    if let Some(ref did) = snapshot.device_id {
-                        let did_bg = did.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("rc-cert-ensure".to_string())
-                            .spawn(move || {
-                                if let Some(rt) = global_runtime() {
-                                    let _ = rt.auth.ensure_device_cert(&did_bg);
-                                }
-                            });
-                    }
-                }
-                let mut q = events_tx.lock().unwrap_or_else(|e| e.into_inner());
-                if q.len() >= 128 {
-                    q.pop_front();
-                }
-                q.push_back(SignalUiEvent::Status(snapshot));
-            },
-        );
-        *sig_guard = Some(Arc::new(handle));
-        self.signal_dirty.store(true, Ordering::Release);
+        if active_sig.is_some() {
+            self.sync_host_signal_client(active_sig);
+        }
     }
 
     pub fn stop_signal_and_session(&self) {
         self.stop_host();
         self.disconnect_session(false);
-        let mut sig_guard = self.signal.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = sig_guard.take() {
+        let old = self.signal.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(old) = old {
             old.request_stop();
         }
         *self
@@ -382,6 +474,7 @@ impl AndroidRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = ServerConfig::default().disabled_snapshot();
         self.signal_dirty.store(true, Ordering::Release);
+        self.sync_host_signal_client(None);
     }
 
     fn pump_incoming_relay(&self) {
@@ -630,14 +723,14 @@ impl AndroidRuntime {
 
         // Ensure device cert is issued before building mTLS bundle when possible.
         let mut cert_err: Option<UiError> = None;
-        let self_device_id = self
+        if let Some(did) = self
             .signal_snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .device_id
-            .clone();
-        if let Some(did) = self_device_id.as_deref() {
-            if let Err(e) = self.auth.ensure_device_cert(did) {
+            .clone()
+        {
+            if let Err(e) = self.auth.ensure_device_cert(&did) {
                 cert_err = Some(e.to_ui_error(ErrorPlatform::Android));
             }
         }
@@ -655,43 +748,25 @@ impl AndroidRuntime {
             }));
         }
 
-        // Ultra-low-latency route-aware defaults: LAN / direct IP defaults to 1080p@120fps,
-        // P2P / Relay starts at 1080p@60fps; higher resolutions can be selected anytime in Display.
+        // Follow host current display mode and auto-HiDPI by default (width = 0, height = 0)
+        // with core v0.2.12 defaults (60fps / 14 Mbps) unless explicitly overridden.
         let is_lan_route = is_direct_ip || lan_direct_addr.is_some();
-        let (default_w, default_h, default_fps, default_bps) = if is_lan_route {
-            (1920, 1080, 120, 20_000_000)
-        } else {
-            (1920, 1080, 60, 10_000_000)
-        };
+        let (init_w, init_h, init_fps, init_bps) =
+            resolve_initial_stream_params(req.width, req.height, req.fps, req.bitrate_bps);
 
         let signal_client = self
             .signal
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let self_device_name = Some(
-            self.device_name
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-        )
-        .filter(|s| !s.trim().is_empty());
         let ui_cfg = UiSessionConfig {
             connect_addr,
             password: req.password.filter(|p| !p.is_empty()),
             watch_only: req.watch_only,
-            width: if req.width > 0 { req.width } else { default_w },
-            height: if req.height > 0 {
-                req.height
-            } else {
-                default_h
-            },
-            fps: if req.fps > 0 { req.fps } else { default_fps },
-            bitrate_bps: if req.bitrate_bps > 0 {
-                req.bitrate_bps
-            } else {
-                default_bps
-            },
+            width: init_w,
+            height: init_h,
+            fps: init_fps,
+            bitrate_bps: init_bps,
             prefer_hardware: prefer_hardware_decode(),
             clipboard_enabled: req.clipboard_enabled,
             audio_enabled: req.audio_enabled,
@@ -706,8 +781,8 @@ impl AndroidRuntime {
             lan_direct_addr,
             signal_client,
             target_device_id: target_device_id.clone(),
-            self_device_id,
-            self_device_name,
+            self_device_id: self.current_device_id(),
+            self_device_name: Some(self.device_name()),
             self_os: Some("android".to_string()),
         };
 
@@ -764,6 +839,9 @@ impl AndroidRuntime {
         };
         if let Some(sig) = sig_opt {
             sig.trigger_reconnect("network_route_changed");
+            self.sync_host_signal_client(Some(sig));
+        } else {
+            self.ensure_signal_started();
         }
         let g = self.session.read().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = g.as_ref() {
@@ -1387,9 +1465,7 @@ impl AndroidRuntime {
             let _ = sig.set_allow_remote_control(true);
             let _ = sig.set_allow_remote_assist(req.allow_remote_assist);
         }
-        if let Some(host) = self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            host.set_signal_client(sig_opt);
-        }
+        self.sync_host_signal_client(sig_opt);
 
         Ok(json!({
             "started": true,
@@ -1416,6 +1492,7 @@ impl AndroidRuntime {
         }
         let old = self.host.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut handle) = old {
+            handle.set_signal_client(None);
             handle.stop();
         }
         host_android::reset_host_queues();
@@ -1692,6 +1769,8 @@ mod tests {
     use super::*;
     use rc_client_core::auth_client::load_auth_session;
 
+    static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn resolve_device_key_prefers_valid_override_and_falls_back_on_invalid() {
         let fallback = "fallback_pubkey_hex";
@@ -1714,6 +1793,7 @@ mod tests {
 
     #[test]
     fn close_active_session_only_preserves_epoch() {
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let temp_dir = std::env::temp_dir().join(format!(
             "rc-runtime-epoch-test-{}",
             SystemTime::now()
@@ -1903,5 +1983,205 @@ mod tests {
             resolve_connection_mode_and_relay(None, false),
             (ConnectionMode::Auto, false)
         );
+    }
+
+    fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rc-android-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let cert_mgr = Arc::new(CertManager::load_or_init(temp_dir.join("certs")).unwrap());
+        let auth_path = temp_dir.join("auth.json");
+        let auth = AuthSessionManager::new(
+            ServerConfig::default(),
+            auth_path.clone(),
+            Arc::clone(&cert_mgr),
+        );
+        let rt = AndroidRuntime {
+            device_name: Mutex::new("test-android".to_string()),
+            device_key: "key".to_string(),
+            auth_path,
+            auth,
+            cert_mgr,
+            signal: Mutex::new(None),
+            signal_events: Arc::new(Mutex::new(VecDeque::new())),
+            signal_snapshot: Arc::new(Mutex::new(ServerConfig::default().disabled_snapshot())),
+            signal_dirty: Arc::new(AtomicBool::new(true)),
+            last_reported_refresh: Mutex::new(String::new()),
+            lan: Mutex::new(None),
+            session: RwLock::new(None),
+            last_session_running: AtomicBool::new(false),
+            session_epoch: AtomicU64::new(0),
+            host: Mutex::new(None),
+            last_host_running: AtomicBool::new(false),
+            host_allow_remote_assist: AtomicBool::new(false),
+            host_allow_assist_file_transfer: AtomicBool::new(true),
+            upnp_enabled: AtomicBool::new(false),
+        };
+        (rt, temp_dir)
+    }
+
+    #[test]
+    fn build_signal_client_options_enables_dynamic_lan_discovery_and_reflects_runtime_flags() {
+        let (rt, temp_dir) = build_isolated_test_runtime("sig-opts");
+        rt.host_allow_remote_assist.store(true, Ordering::Release);
+        rt.last_host_running.store(true, Ordering::Release);
+        rt.upnp_enabled.store(true, Ordering::Release);
+
+        let opts = rt.build_signal_client_options(None, None);
+        assert!(opts.dynamic_lan_discovery);
+        assert!(opts.allow_remote_assist);
+        assert_eq!(opts.allow_remote_control, Some(true));
+        assert!(opts.upnp_enabled);
+        assert_eq!(
+            opts.device_pubkey.as_deref(),
+            Some(rt.cert_mgr.device_pubkey_hex().as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn signal_lifecycle_syncs_host_signal_client_without_deadlock() {
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (rt, temp_dir) = build_isolated_test_runtime("sig-lifecycle");
+        let host = HostHandle::spawn(UiHostConfig::default()).expect("spawn local host handle");
+        *rt.host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+        rt.last_host_running.store(true, Ordering::Release);
+
+        let sig = Arc::new(SignalClientHandle::spawn_with_options(
+            ServerConfig::default(),
+            "test-android".to_string(),
+            Vec::new(),
+            rt.build_signal_client_options(None, None),
+            |_| {},
+        ));
+        *rt.signal.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&sig));
+
+        // Verify network change and full stop path release `self.signal` before locking `self.host`
+        // and terminate cleanly without deadlocking.
+        rt.sync_host_signal_client(Some(Arc::clone(&sig)));
+        rt.on_network_changed();
+        rt.stop_signal_and_session();
+
+        assert!(rt
+            .signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none());
+        assert!(rt.host.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn resolve_initial_stream_params_defaults_to_host_mode_and_14m_60fps() {
+        assert_eq!(
+            resolve_initial_stream_params(0, 0, 0, 0),
+            (0, 0, 60, 14_000_000)
+        );
+        assert_eq!(
+            resolve_initial_stream_params(1512, 982, 120, 30_000_000),
+            (1512, 982, 120, 30_000_000)
+        );
+    }
+
+    #[test]
+    fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_false() {
+        use crate::ndk_media::CodecCandidate;
+        use rc_client_core::codec_selector::HardwareCapsStore;
+        use rc_encode::Codec;
+
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        register_android_hooks();
+        set_codec_candidates(vec![
+            CodecCandidate {
+                codec: "av1".to_string(),
+                name: "c2.qti.av1.decoder.low_latency".to_string(),
+                hardware: true,
+                low_latency: true,
+                max_width: 4096,
+                max_height: 2176,
+            },
+            CodecCandidate {
+                codec: "hevc".to_string(),
+                name: "c2.qti.hevc.decoder.low_latency".to_string(),
+                hardware: true,
+                low_latency: true,
+                max_width: 4096,
+                max_height: 2176,
+            },
+            CodecCandidate {
+                codec: "h264".to_string(),
+                name: "c2.qti.avc.decoder.low_latency".to_string(),
+                hardware: true,
+                low_latency: true,
+                max_width: 4096,
+                max_height: 2176,
+            },
+        ]);
+
+        assert!(!rc_pipeline::platform_supports_hevc());
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rc-android-hw-caps-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::env::set_var(ENV_CONFIG_DIR, &temp_dir);
+        warm_hardware_caps_cache(&temp_dir);
+
+        let disk_store = HardwareCapsStore::new_from_disk(
+            default_hardware_caps_cache_path(),
+            HardwareCapsCacheKey::current_default(),
+        );
+        let disk_entry = disk_store.cached_snapshot().expect(
+            "disk hardware-caps-cache.json should be populated by warm_hardware_caps_cache",
+        );
+        assert_eq!(
+            disk_entry.encode_caps.len(),
+            1,
+            "enc={:?}",
+            disk_entry.encode_caps
+        );
+        assert_eq!(disk_entry.encode_caps[0].codec, Codec::H264);
+        assert!(
+            disk_entry
+                .decode_caps
+                .iter()
+                .any(|c| c.codec == Codec::Hevc && c.hardware),
+            "expected Hevc hw decode cap at {:?}, got {:?}",
+            default_hardware_caps_cache_path(),
+            disk_entry.decode_caps
+        );
+        assert!(
+            disk_entry
+                .decode_caps
+                .iter()
+                .any(|c| c.codec == Codec::Av1 && c.hardware),
+            "expected Av1 hw decode cap, got {:?}",
+            disk_entry.decode_caps
+        );
+
+        let mut decode_codecs: Vec<Codec> = Vec::new();
+        for _ in 0..20 {
+            let caps = cached_or_platform_decode_caps(true);
+            decode_codecs = caps.iter().map(|c| c.codec).collect();
+            if decode_codecs.contains(&Codec::Hevc) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(decode_codecs.contains(&Codec::Hevc));
+        assert!(decode_codecs.contains(&Codec::H264));
+
+        std::env::remove_var(ENV_CONFIG_DIR);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
