@@ -1,0 +1,5 @@
+/target
+/build-jni
+/core-release-assets
+core-signing-private.pem
+.DS_Store
