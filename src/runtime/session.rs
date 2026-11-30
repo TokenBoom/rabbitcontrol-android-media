@@ -33,7 +33,7 @@ use super::{
     OpenSessionRequest,
 };
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::field_reassign_with_default)]
 pub(super) fn build_ui_session_config(
     req: &OpenSessionRequest,
     connect_addr: SocketAddr,
@@ -54,35 +54,35 @@ pub(super) fn build_ui_session_config(
     self_device_id: Option<String>,
     self_device_name: Option<String>,
 ) -> UiSessionConfig {
-    UiSessionConfig {
-        connect_addr,
-        password: req.password.as_ref().filter(|p| !p.is_empty()).cloned(),
-        watch_only: req.watch_only,
-        width: init_w,
-        height: init_h,
-        fps: init_fps,
-        bitrate_bps: init_bps,
-        // Always keep platform backends active (`AndroidMediaProvider` / `AAudioPlayer` / clipboard);
-        // `prefer_hardware_decode` independently controls HW vs SW video decoding.
-        prefer_hardware: true,
-        prefer_hardware_decode: prefer_hardware_decode(),
-        clipboard_enabled: req.clipboard_enabled,
-        audio_enabled: req.audio_enabled,
-        relay_grant,
-        force_relay,
-        connection_mode,
-        tools_only: req.tools_only,
-        encrypt_connection,
-        mtls_config,
-        owner_grant,
-        owner_signer,
-        lan_direct_addr,
-        signal_client,
-        target_device_id,
-        self_device_id,
-        self_device_name,
-        self_os: Some("android".to_string()),
-    }
+    let mut cfg = UiSessionConfig::default();
+    cfg.connect_addr = connect_addr;
+    cfg.password = req.password.as_ref().filter(|p| !p.is_empty()).cloned();
+    cfg.watch_only = req.watch_only;
+    cfg.width = init_w;
+    cfg.height = init_h;
+    cfg.fps = init_fps;
+    cfg.bitrate_bps = init_bps;
+    // Always keep platform backends active (`AndroidMediaProvider` / `AAudioPlayer` / clipboard);
+    // `prefer_hardware_decode` independently controls HW vs SW video decoding.
+    cfg.prefer_hardware = true;
+    cfg.prefer_hardware_decode = prefer_hardware_decode();
+    cfg.clipboard_enabled = req.clipboard_enabled;
+    cfg.audio_enabled = req.audio_enabled;
+    cfg.relay_grant = relay_grant;
+    cfg.force_relay = force_relay;
+    cfg.connection_mode = connection_mode;
+    cfg.tools_only = req.tools_only;
+    cfg.encrypt_connection = encrypt_connection;
+    cfg.mtls_config = mtls_config;
+    cfg.owner_grant = owner_grant;
+    cfg.owner_signer = owner_signer;
+    cfg.lan_direct_addr = lan_direct_addr;
+    cfg.signal_client = signal_client;
+    cfg.target_device_id = target_device_id;
+    cfg.self_device_id = self_device_id;
+    cfg.self_device_name = self_device_name;
+    cfg.self_os = Some("android".to_string());
+    cfg
 }
 
 impl AndroidRuntime {
