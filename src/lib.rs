@@ -696,6 +696,29 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_requestWol(
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setNetworkInterfacesJson(
+    mut env: JNIEnv,
+    _: JObject,
+    interfaces_json: JString,
+) -> jboolean {
+    let Some(raw) = jstr_to_string(&mut env, &interfaces_json) else {
+        return 0;
+    };
+    match platform_android::set_network_interfaces_snapshot_json(&raw) {
+        Ok(_) => 1,
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_clearNetworkInterfaces(
+    _env: JNIEnv,
+    _: JObject,
+) {
+    platform_android::clear_network_interfaces_snapshot();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

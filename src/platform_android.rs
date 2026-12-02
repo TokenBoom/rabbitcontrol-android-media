@@ -1,11 +1,13 @@
 //! Registration of Android hardware backends into rabbitcontrol-core hooks.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use rc_audio::{AudioBackendProvider, AudioCapture, AudioPlayer};
 use rc_capture::CaptureBackend;
+use rc_client_core::net_iface::{InterfaceKind, RawNetworkInterface};
 use rc_client_core::platform::{
     ClientPlatformHooks, HardwareRendererOutput, PlatformDisplayMode, PreallocatedRenderSurface,
 };
@@ -18,6 +20,7 @@ use rc_pipeline::{
 use rc_render::Renderer;
 use rc_session::ClipboardBackend;
 use rc_types::{Resolution, Result};
+use serde::Deserialize;
 
 use crate::host_android::{
     self, AndroidCaptureBackend, AndroidInputInjector, AndroidPassthroughEncoder,
@@ -403,10 +406,110 @@ fn read_android_proxy_via_jni() -> Option<ProxyConfig> {
     None
 }
 
+static PUSHED_NET_IFACES: OnceLock<RwLock<Option<Vec<RawNetworkInterface>>>> = OnceLock::new();
+
+fn pushed_net_ifaces() -> &'static RwLock<Option<Vec<RawNetworkInterface>>> {
+    PUSHED_NET_IFACES.get_or_init(|| RwLock::new(None))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidNetIfaceDto {
+    name: String,
+    #[serde(default)]
+    index: Option<u32>,
+    #[serde(default)]
+    ipv4s: Vec<String>,
+    #[serde(default)]
+    global_ipv6s: Vec<String>,
+    #[serde(default)]
+    kind_hint: Option<String>,
+}
+
+fn parse_kind_hint(raw: &str) -> Option<InterfaceKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "physical" => Some(InterfaceKind::Physical),
+        "overlay_vpn" | "overlayvpn" | "vpn" => Some(InterfaceKind::OverlayVpn),
+        "proxy_fake_tun" | "proxyfaketun" => Some(InterfaceKind::ProxyFakeTun),
+        "container_bridge" | "containerbridge" | "bridge" => Some(InterfaceKind::ContainerBridge),
+        _ => None,
+    }
+}
+
+fn parse_v4_str(raw: &str) -> Option<Ipv4Addr> {
+    let tok = raw.trim().split('/').next()?.trim();
+    tok.parse::<Ipv4Addr>().ok()
+}
+
+fn parse_v6_str(raw: &str) -> Option<Ipv6Addr> {
+    let no_cidr = raw.trim().split('/').next()?.trim();
+    let no_zone = no_cidr.split('%').next()?.trim();
+    let unbracketed = no_zone.trim_start_matches('[').trim_end_matches(']');
+    unbracketed.parse::<Ipv6Addr>().ok()
+}
+
+pub fn parse_network_interfaces_json(
+    json: &str,
+) -> std::result::Result<Vec<RawNetworkInterface>, String> {
+    let items: Vec<AndroidNetIfaceDto> =
+        serde_json::from_str(json).map_err(|e| format!("invalid network interfaces json: {e}"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let ipv4s: Vec<Ipv4Addr> = item.ipv4s.iter().filter_map(|s| parse_v4_str(s)).collect();
+        let global_ipv6s: Vec<Ipv6Addr> = item
+            .global_ipv6s
+            .iter()
+            .filter_map(|s| parse_v6_str(s))
+            .collect();
+        let kind_hint = item.kind_hint.as_deref().and_then(parse_kind_hint);
+        out.push(RawNetworkInterface {
+            name,
+            index: item.index.filter(|&n| n != 0),
+            ipv4s,
+            global_ipv6s,
+            kind_hint,
+        });
+    }
+    Ok(out)
+}
+
+pub fn register_android_interface_discoverer() -> bool {
+    rc_client_core::platform::register_interface_discoverer(Arc::new(|| {
+        pushed_net_ifaces()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default()
+    }))
+}
+
+pub fn set_network_interfaces_snapshot_json(json: &str) -> std::result::Result<usize, String> {
+    let parsed = parse_network_interfaces_json(json)?;
+    let count = parsed.len();
+    let _ = register_android_interface_discoverer();
+    let mut guard = pushed_net_ifaces()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(parsed);
+    Ok(count)
+}
+
+pub fn clear_network_interfaces_snapshot() {
+    let mut guard = pushed_net_ifaces()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 pub fn register_android_hooks() {
     REGISTERED.get_or_init(|| {
         let _ = rc_pipeline::register_platform_provider(Arc::new(AndroidMediaProvider));
         let _ = rc_client_core::platform::register_platform_hooks(Arc::new(AndroidPlatformHooks));
+        let _ = register_android_interface_discoverer();
         let _ = rc_audio::register_audio_provider(Arc::new(AndroidAudioProvider));
         let _ = rc_session::register_clipboard_provider(Arc::new(|| {
             Ok(Box::new(AndroidClipboardBackend))
@@ -516,5 +619,26 @@ mod tests {
 
         // Non-Android host test returns None cleanly without panicking.
         assert!(AndroidPlatformHooks.resolve_system_proxy().is_none());
+    }
+
+    #[test]
+    fn android_network_interfaces_snapshot_json_roundtrip() {
+        let payload = r#"[
+            {"name":"wlan0","index":15,"ipv4s":["192.168.50.77/24"],"globalIpv6s":["240e:1234::77"],"kindHint":"physical"},
+            {"name":"tun0","index":22,"ipv4s":["100.64.0.9"],"kindHint":"overlay_vpn"},
+            {"name":"tun1","index":23,"ipv4s":["198.18.0.1"],"kindHint":"physical"}
+        ]"#;
+        let count = set_network_interfaces_snapshot_json(payload).expect("valid json");
+        assert_eq!(count, 3);
+        let snap = rc_client_core::net_iface::discover_interfaces();
+        assert_eq!(snap.interfaces.len(), 3);
+        assert_eq!(snap.interfaces[0].name, "wlan0");
+        assert_eq!(snap.interfaces[0].index, Some(15));
+        assert_eq!(snap.interfaces[0].kind, InterfaceKind::Physical);
+        assert_eq!(snap.interfaces[1].kind, InterfaceKind::OverlayVpn);
+        assert_eq!(snap.interfaces[2].kind, InterfaceKind::ProxyFakeTun);
+
+        clear_network_interfaces_snapshot();
+        assert!(set_network_interfaces_snapshot_json("not-json").is_err());
     }
 }
