@@ -703,11 +703,11 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setNetworkInt
     interfaces_json: JString,
 ) -> jboolean {
     let Some(raw) = jstr_to_string(&mut env, &interfaces_json) else {
-        return 0;
+        return jni::sys::JNI_FALSE;
     };
     match platform_android::set_network_interfaces_snapshot_json(&raw) {
-        Ok(_) => 1,
-        Err(_) => 0,
+        Ok(_) => jni::sys::JNI_TRUE,
+        Err(_) => jni::sys::JNI_FALSE,
     }
 }
 
