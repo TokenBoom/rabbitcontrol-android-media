@@ -602,6 +602,23 @@ impl AndroidRuntime {
         }
     }
 
+    pub fn terminal_cached_font(&self, font_id: &str) -> Result<Vec<u8>, UiError> {
+        let session = self.session.read().unwrap_or_else(|e| e.into_inner());
+        let handle = session.as_ref().ok_or_else(|| {
+            resolve_ui_error(
+                codes::SESSION_NOT_FOUND,
+                ErrorPlatform::Android,
+                &[],
+                None,
+                None,
+            )
+        })?;
+        handle
+            .tools()
+            .terminal_get_cached_remote_font(font_id)
+            .map_err(|error| Self::map_tool_error(error, codes::TOOL_TERMINAL_FAILED))
+    }
+
     pub fn tool_call(&self, req: &Value) -> Result<Value, UiError> {
         let g = self.session.read().unwrap_or_else(|e| e.into_inner());
         let handle = g.as_ref().ok_or_else(|| {
@@ -700,6 +717,19 @@ impl AndroidRuntime {
                     .terminal_list()
                     .map_err(|e| Self::map_tool_error(e, codes::TOOL_TERMINAL_FAILED))?;
                 Ok(json!({ "ok": true }))
+            }
+            "terminal_list_remote_fonts" => {
+                tools
+                    .terminal_list_remote_fonts()
+                    .map_err(|error| Self::map_tool_error(error, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "ok": true }))
+            }
+            "terminal_fetch_remote_font" => {
+                let font_id = req["fontId"].as_str().unwrap_or_default().to_string();
+                let req_id = tools
+                    .terminal_fetch_remote_font(font_id)
+                    .map_err(|error| Self::map_tool_error(error, codes::TOOL_TERMINAL_FAILED))?;
+                Ok(json!({ "reqId": req_id }))
             }
             "terminal_open" => {
                 let cols = req["cols"].as_u64().unwrap_or(80) as u16;
