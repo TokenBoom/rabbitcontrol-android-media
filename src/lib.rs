@@ -517,6 +517,31 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_toolCall(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_terminalGetCachedFont(
+    mut env: JNIEnv,
+    _: JObject,
+    font_id: JString,
+) -> jbyteArray {
+    let Some(runtime) = runtime::global_runtime() else {
+        throw_resolved_ui_error(&mut env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
+        return ptr::null_mut();
+    };
+    let Some(font_id) = jstr_to_string(&mut env, &font_id) else {
+        throw_resolved_ui_error(&mut env, codes::VALIDATION_INVALID_INPUT, None);
+        return ptr::null_mut();
+    };
+    match runtime.terminal_cached_font(&font_id) {
+        Ok(bytes) => env
+            .byte_array_from_slice(&bytes)
+            .map_or(ptr::null_mut(), |array| array.into_raw()),
+        Err(error) => {
+            throw_ui_error(&mut env, "java/lang/IllegalStateException", &error);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setHostScreenMetrics(
     _: JNIEnv,
     _: JObject,
