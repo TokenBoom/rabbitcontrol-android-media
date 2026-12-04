@@ -255,3 +255,94 @@ fn decoder_stream_state_tracks_av1_sequence_header_and_output_format_changes() {
     assert!(state.apply_output_format_packed(super::stream::pack_dimensions(2560, 1600)));
     assert_eq!((state.width, state.height), (2560, 1600));
 }
+
+#[test]
+fn probed_encode_capabilities_gates_hw_hevc_and_never_advertises_av1() {
+    // 1. Legacy decoder-only APK: zero `encoder: true` candidates -> H.264-only fallback.
+    let legacy = vec![CodecCandidate {
+        codec: "hevc".to_string(),
+        name: "c2.qti.hevc.decoder.low_latency".to_string(),
+        hardware: true,
+        low_latency: true,
+        max_width: 4096,
+        max_height: 2176,
+        encoder: false,
+    }];
+    assert!(!supports_hardware_hevc_encoder_for(&legacy));
+    let legacy_caps = probed_encode_capabilities_for(&legacy);
+    assert_eq!(legacy_caps.len(), 1);
+    assert_eq!(legacy_caps[0].codec, Codec::H264);
+    assert!(legacy_caps[0].hardware);
+    assert_eq!(legacy_caps[0].latency_tier, LatencyTier::UltraLow);
+
+    // 2. Software-only HEVC encoder or tiny resolution HEVC encoder must never enable HEVC.
+    let sw_hevc = vec![
+        CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.android.hevc.encoder".to_string(),
+            hardware: false,
+            low_latency: false,
+            max_width: 3840,
+            max_height: 2160,
+            encoder: true,
+        },
+        CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.broken.tiny.hevc.encoder".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 320,
+            max_height: 240,
+            encoder: true,
+        },
+    ];
+    assert!(!supports_hardware_hevc_encoder_for(&sw_hevc));
+    let sw_caps = probed_encode_capabilities_for(&sw_hevc);
+    assert_eq!(sw_caps.len(), 1);
+    assert_eq!(sw_caps[0].codec, Codec::H264);
+
+    // 3. Hardware HEVC encoder (even without FEATURE_LowLatency) + HW AV1 encoder:
+    //    must expose HEVC as UltraLow + H.264, and must NEVER advertise AV1.
+    let full = vec![
+        CodecCandidate {
+            codec: "av1".to_string(),
+            name: "c2.qti.av1.encoder".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 4096,
+            max_height: 2160,
+            encoder: true,
+        },
+        CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.qti.hevc.encoder".to_string(),
+            hardware: true,
+            low_latency: false,
+            max_width: 4096,
+            max_height: 2176,
+            encoder: true,
+        },
+        CodecCandidate {
+            codec: "h264".to_string(),
+            name: "c2.qti.avc.encoder".to_string(),
+            hardware: true,
+            low_latency: false,
+            max_width: 3840,
+            max_height: 2160,
+            encoder: true,
+        },
+    ];
+    assert!(supports_hardware_hevc_encoder_for(&full));
+    let full_caps = probed_encode_capabilities_for(&full);
+    assert_eq!(full_caps.len(), 2);
+    assert_eq!(full_caps[0].codec, Codec::Hevc);
+    assert!(full_caps[0].hardware);
+    assert_eq!(full_caps[0].latency_tier, LatencyTier::UltraLow);
+    assert_eq!(
+        (full_caps[0].max_width, full_caps[0].max_height),
+        (4096, 2176)
+    );
+    assert_eq!(full_caps[1].codec, Codec::H264);
+    assert_eq!(full_caps[1].latency_tier, LatencyTier::UltraLow);
+    assert!(!full_caps.iter().any(|c| c.codec == Codec::Av1));
+}

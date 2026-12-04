@@ -184,6 +184,87 @@ pub fn inspect_hevc_annexb(data: &[u8]) -> HevcAccessUnitInfo {
     info
 }
 
+/// Zero-allocation Annex-B keyframe codec classifier used to guard against cross-codec
+/// transition bleed (H.264 <-> HEVC) and silent runtime encoder fallback.
+///
+/// Classification rules (strictly fail-open `None` on ambiguous / CSD-less / synthetic buffers):
+/// - H.264: SPS (7) + PPS (8) + IDR (5) with `forbidden_zero_bit == 0`.
+/// - HEVC: SPS (33) + PPS (34) + IRAP (16..=21) with `forbidden_zero_bit == 0` and
+///   `nuh_temporal_id_plus1 != 0` (VPS 32 is optional because some Android OEM encoders omit it).
+/// - Returns `None` if neither or both match.
+pub fn detect_keyframe_codec(data: &[u8]) -> Option<rc_encode::Codec> {
+    let len = data.len();
+    let mut i = 0usize;
+    let mut cur_start: Option<usize> = None;
+
+    let mut h264_sps = false;
+    let mut h264_pps = false;
+    let mut h264_idr = false;
+    let mut hevc_sps = false;
+    let mut hevc_pps = false;
+    let mut hevc_irap = false;
+
+    let mut inspect_nal = |nal: &[u8]| {
+        if nal.is_empty() || (nal[0] & 0x80) != 0 {
+            return;
+        }
+        match nal[0] & 0x1F {
+            5 => h264_idr = true,
+            7 => h264_sps = true,
+            8 => h264_pps = true,
+            _ => {}
+        }
+        if nal.len() >= 2 && (nal[1] & 0x07) != 0 {
+            match (nal[0] >> 1) & 0x3F {
+                16..=21 => hevc_irap = true,
+                33 => hevc_sps = true,
+                34 => hevc_pps = true,
+                _ => {}
+            }
+        }
+    };
+
+    while i < len {
+        let sc_len = if i + 4 <= len
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else if i + 3 <= len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else {
+            0
+        };
+
+        if sc_len > 0 {
+            if let Some(start) = cur_start {
+                if start < i {
+                    inspect_nal(&data[start..i]);
+                }
+            }
+            cur_start = Some(i + sc_len);
+            i += sc_len;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(start) = cur_start {
+        if start < len {
+            inspect_nal(&data[start..len]);
+        }
+    }
+
+    let is_h264 = h264_sps && h264_pps && h264_idr;
+    let is_hevc = hevc_sps && hevc_pps && hevc_irap;
+    match (is_hevc, is_h264) {
+        (true, false) => Some(rc_encode::Codec::Hevc),
+        (false, true) => Some(rc_encode::Codec::H264),
+        _ => None,
+    }
+}
+
 /// Parsed summary of a single AV1 temporal unit (OBU stream).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Av1TemporalUnitInfo {
@@ -790,5 +871,57 @@ mod tests {
         let info2 = inspect_av1_obus(&tu2);
         assert_eq!(info2.dimensions, Some((2560, 1440)));
         assert_ne!(info1.sequence_header, info2.sequence_header);
+    }
+
+    #[test]
+    fn detect_keyframe_codec_classifies_h264_hevc_and_fails_open() {
+        // H.264 4-byte start code: SPS(0x67) + PPS(0x68) + IDR(0x65)
+        let h264_4b = [
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0, 0, 0, 1, 0x65,
+            0x88, 0x84,
+        ];
+        assert_eq!(
+            detect_keyframe_codec(&h264_4b),
+            Some(rc_encode::Codec::H264)
+        );
+
+        // H.264 3-byte start code
+        let h264_3b = [
+            0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xCE, 0, 0, 1, 0x65, 0x88,
+        ];
+        assert_eq!(
+            detect_keyframe_codec(&h264_3b),
+            Some(rc_encode::Codec::H264)
+        );
+
+        // HEVC with VPS(0x40) + SPS(0x42) + PPS(0x44) + IDR_W_RADL(0x26)
+        let hevc_full = [
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01,
+            0xC1, 0, 0, 0, 1, 0x26, 0x01, 0xAF,
+        ];
+        assert_eq!(
+            detect_keyframe_codec(&hevc_full),
+            Some(rc_encode::Codec::Hevc)
+        );
+
+        // HEVC without VPS (OEM encoder omitting VPS): SPS(0x42) + PPS(0x44) + IDR_N_LP(0x28)
+        let hevc_no_vps = [
+            0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 1, 0x44, 0x01, 0xC1, 0, 0, 1, 0x28, 0x01, 0xAF,
+        ];
+        assert_eq!(
+            detect_keyframe_codec(&hevc_no_vps),
+            Some(rc_encode::Codec::Hevc)
+        );
+
+        // Corrupted forbidden_zero_bit == 1 must be ignored -> fail-open None
+        let bad_forbidden = [
+            0, 0, 0, 1, 0xE7, 0x64, 0, 0, 0, 1, 0xE8, 0xEE, 0, 0, 0, 1, 0xE5,
+        ];
+        assert_eq!(detect_keyframe_codec(&bad_forbidden), None);
+
+        // Synthetic / CSD-less keyframe (used by unit tests) -> fail-open None
+        let synthetic_idr = [0, 0, 0, 1, 0x65, 0x01];
+        assert_eq!(detect_keyframe_codec(&synthetic_idr), None);
+        assert_eq!(detect_keyframe_codec(&[]), None);
     }
 }

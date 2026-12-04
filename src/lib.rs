@@ -670,8 +670,80 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pushHostEncod
     if data.is_null() {
         return;
     }
-    if let Ok(bytes) = env.convert_byte_array(&data) {
-        host_android::push_host_encoded_frame(bytes, is_keyframe != 0);
+    match env.convert_byte_array(&data) {
+        Ok(bytes) => host_android::push_host_encoded_frame(bytes, is_keyframe != 0),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pushHostEncodedFrameWithTimestamp(
+    env: JNIEnv,
+    _: JObject,
+    data: jni::objects::JByteArray,
+    is_keyframe: jboolean,
+    timestamp_delta_us: jlong,
+) {
+    if data.is_null() {
+        return;
+    }
+    match env.convert_byte_array(&data) {
+        Ok(bytes) => host_android::push_host_encoded_frame_with_timestamp(
+            bytes,
+            is_keyframe != 0,
+            timestamp_delta_us,
+        ),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setHostWallpaperJpeg(
+    env: JNIEnv,
+    _: JObject,
+    data: jni::objects::JByteArray,
+) -> jboolean {
+    if data.is_null() {
+        return if platform_android::set_host_wallpaper_jpeg(None) {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        };
+    }
+    let len = match env.get_array_length(&data) {
+        Ok(n) => n,
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            return jni::sys::JNI_FALSE;
+        }
+    };
+    if !(4..=platform_android::MAX_WIRE_WALLPAPER_BYTES as i32).contains(&len) {
+        return jni::sys::JNI_FALSE;
+    }
+    match env.convert_byte_array(&data) {
+        Ok(bytes) => {
+            if platform_android::set_host_wallpaper_jpeg(Some(bytes)) {
+                jni::sys::JNI_TRUE
+            } else {
+                jni::sys::JNI_FALSE
+            }
+        }
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            jni::sys::JNI_FALSE
+        }
     }
 }
 

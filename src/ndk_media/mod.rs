@@ -120,7 +120,7 @@ pub fn set_codec_candidates(candidates: Vec<CodecCandidate>) {
     *lock.lock().unwrap_or_else(|e| e.into_inner()) = candidates;
 }
 
-fn get_codec_candidates() -> Vec<CodecCandidate> {
+pub(crate) fn get_codec_candidates() -> Vec<CodecCandidate> {
     CODEC_CANDIDATES
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
@@ -128,11 +128,105 @@ fn get_codec_candidates() -> Vec<CodecCandidate> {
         .clone()
 }
 
-#[allow(dead_code)]
-pub fn supports_hardware_hevc() -> bool {
-    get_codec_candidates()
+const MIN_HOST_HW_ENCODER_WIDTH: u32 = 640;
+const MIN_HOST_HW_ENCODER_HEIGHT: u32 = 480;
+
+pub(crate) fn supports_hardware_hevc_encoder_for(candidates: &[CodecCandidate]) -> bool {
+    candidates.iter().any(|c| {
+        c.encoder
+            && c.hardware
+            && Codec::parse_lossy(&c.codec) == Some(Codec::Hevc)
+            && c.max_width >= MIN_HOST_HW_ENCODER_WIDTH
+            && c.max_height >= MIN_HOST_HW_ENCODER_HEIGHT
+    })
+}
+
+pub fn supports_hardware_hevc_encoder() -> bool {
+    supports_hardware_hevc_encoder_for(&get_codec_candidates())
+}
+
+pub fn probed_encode_capabilities() -> Vec<CodecCapability> {
+    probed_encode_capabilities_for(&get_codec_candidates())
+}
+
+pub(crate) fn probed_encode_capabilities_for(
+    candidates: &[CodecCandidate],
+) -> Vec<CodecCapability> {
+    let mut caps = Vec::new();
+
+    // Only advertise HEVC when the Android APK reported a hardware HEVC encoder candidate
+    // (`encoder: true && hardware: true`). Older APKs only send decoder candidates (`encoder: false`)
+    // and therefore stay H.264-only automatically. AV1 is never advertised here because Kotlin's
+    // `HostScreenEncoder` only supports H.264 and HEVC.
+    if let Some(hevc) = candidates
         .iter()
-        .any(|c| Codec::parse_lossy(&c.codec) == Some(Codec::Hevc) && c.hardware)
+        .filter(|c| {
+            c.encoder
+                && c.hardware
+                && Codec::parse_lossy(&c.codec) == Some(Codec::Hevc)
+                && c.max_width >= MIN_HOST_HW_ENCODER_WIDTH
+                && c.max_height >= MIN_HOST_HW_ENCODER_HEIGHT
+        })
+        .max_by_key(|c| {
+            (
+                c.low_latency,
+                u64::from(c.max_width) * u64::from(c.max_height),
+            )
+        })
+    {
+        caps.push(CodecCapability {
+            codec: Codec::Hevc,
+            hardware: true,
+            max_width: hevc.max_width.max(1920),
+            max_height: hevc.max_height.max(1080),
+            max_pixel_rate: 600_000_000,
+            screen_content_tools: false,
+            chroma: ChromaSubsampling::Yuv420,
+            // Align with `probed_decode_capabilities_for` and `rc_pipeline::default_codec_capabilities`:
+            // many Android hardware HEVC encoders omit `FEATURE_LowLatency` despite <10ms encode times.
+            latency_tier: LatencyTier::UltraLow,
+        });
+    }
+
+    if let Some(h264) = candidates
+        .iter()
+        .filter(|c| c.encoder && Codec::parse_lossy(&c.codec) == Some(Codec::H264))
+        .max_by_key(|c| {
+            (
+                c.hardware,
+                c.low_latency,
+                u64::from(c.max_width) * u64::from(c.max_height),
+            )
+        })
+    {
+        caps.push(CodecCapability {
+            codec: Codec::H264,
+            hardware: h264.hardware,
+            max_width: h264.max_width.max(1920),
+            max_height: h264.max_height.max(1080),
+            max_pixel_rate: 280_000_000,
+            screen_content_tools: false,
+            chroma: ChromaSubsampling::Yuv420,
+            latency_tier: if h264.hardware {
+                LatencyTier::UltraLow
+            } else {
+                LatencyTier::Normal
+            },
+        });
+    } else {
+        caps.push(CodecCapability {
+            codec: Codec::H264,
+            hardware: true,
+            max_width: 3840,
+            max_height: 2160,
+            max_pixel_rate: 280_000_000,
+            screen_content_tools: false,
+            chroma: ChromaSubsampling::Yuv420,
+            latency_tier: LatencyTier::UltraLow,
+        });
+    }
+
+    caps
 }
 
 pub fn probed_decode_capabilities() -> Vec<CodecCapability> {

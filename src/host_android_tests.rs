@@ -1,14 +1,12 @@
 use super::*;
 
-static TEST_QUEUE_LOCK: Mutex<()> = Mutex::new(());
-
 fn sample_packet(tag: u8, is_keyframe: bool) -> Vec<u8> {
     vec![0, 0, 0, 1, if is_keyframe { 0x65 } else { 0x41 }, tag]
 }
 
 #[test]
 fn host_capture_and_passthrough_encode_roundtrip() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let cfg = PipelineConfig {
         resolution: Resolution::new(1080, 2400),
@@ -24,7 +22,8 @@ fn host_capture_and_passthrough_encode_roundtrip() {
             width: 1080,
             height: 2400,
             fps: 60,
-            bitrate_bps: 8_000_000
+            bitrate_bps: 8_000_000,
+            codec: "h264",
         })
     ));
 
@@ -42,7 +41,7 @@ fn host_capture_and_passthrough_encode_roundtrip() {
         .expect("next_frame ok")
         .expect("frame present");
 
-    let mut enc = AndroidPassthroughEncoder;
+    let mut enc = AndroidPassthroughEncoder::new(Codec::H264);
     assert!(enc.is_pre_encoded_passthrough());
     let encoded = enc
         .encode(&frame, false, Timestamp(u32::MAX))
@@ -76,7 +75,7 @@ fn host_capture_and_passthrough_encode_roundtrip() {
 
 #[test]
 fn frame_queue_overflow_drops_gop_atomically_and_recovers_on_keyframe() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -126,7 +125,7 @@ fn frame_queue_overflow_drops_gop_atomically_and_recovers_on_keyframe() {
 
 #[test]
 fn frame_queue_overflow_trims_superseded_gop_when_newer_keyframe_exists() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -154,7 +153,7 @@ fn frame_queue_overflow_trims_superseded_gop_when_newer_keyframe_exists() {
 
 #[test]
 fn frame_queue_overflow_preserves_front_keyframe_or_replaces_on_incoming_keyframe() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -191,7 +190,7 @@ fn frame_queue_overflow_preserves_front_keyframe_or_replaces_on_incoming_keyfram
 
 #[test]
 fn request_idr_throttles_deduplicates_and_flushes_deferred_after_cooldown() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -227,7 +226,7 @@ fn request_idr_throttles_deduplicates_and_flushes_deferred_after_cooldown() {
 
 #[test]
 fn host_input_injector_enqueues_events() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let mut inj = AndroidInputInjector;
     inj.inject(&[
@@ -256,7 +255,7 @@ fn host_input_injector_enqueues_events() {
 
 #[test]
 fn host_input_injector_coalesces_adjacent_mouse_move_without_reordering() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -385,7 +384,7 @@ fn host_input_injector_coalesces_adjacent_mouse_move_without_reordering() {
 
 #[test]
 fn host_input_injector_accumulates_sub_line_wheel_pixels_without_amplification() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -431,7 +430,7 @@ fn host_input_injector_accumulates_sub_line_wheel_pixels_without_amplification()
 
 #[test]
 fn host_input_injector_resets_wheel_accumulator_on_reversal_timeout_and_non_scroll() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -547,7 +546,7 @@ fn host_input_injector_resets_wheel_accumulator_on_reversal_timeout_and_non_scro
 
 #[test]
 fn host_input_injector_filters_cross_axis_wheel_jitter_and_handles_axis_switch() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -609,7 +608,7 @@ fn host_input_injector_filters_cross_axis_wheel_jitter_and_handles_axis_switch()
 
 #[test]
 fn host_input_injector_aligns_horizontal_wheel_signs_for_pixel_and_discrete() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -729,7 +728,7 @@ fn host_input_injector_aligns_horizontal_wheel_signs_for_pixel_and_discrete() {
 
 #[test]
 fn host_input_injector_coalesces_adjacent_same_axis_wheel_and_cancels_zero_sum() {
-    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = host_queue_test_lock();
     reset_host_queues();
     let t0 = Instant::now();
 
@@ -793,4 +792,273 @@ fn host_input_injector_coalesces_adjacent_same_axis_wheel_and_cancels_zero_sum()
             horizontal: false
         }]
     ));
+}
+
+fn real_h264_idr(tag: u8) -> Vec<u8> {
+    vec![
+        0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0, 0, 0, 1, 0x65, 0x88,
+        tag,
+    ]
+}
+
+fn real_hevc_idr(tag: u8, with_vps: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if with_vps {
+        out.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C]);
+    }
+    out.extend_from_slice(&[
+        0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0xC1, 0, 0, 0, 1, 0x26, 0x01, tag,
+    ]);
+    out
+}
+
+#[test]
+fn push_host_encoded_frame_with_timestamp_applies_safe_pts_delta_and_stays_monotonic() {
+    let _guard = host_queue_test_lock();
+    reset_host_queues();
+    let t0 = Instant::now();
+    let cfg = PipelineConfig {
+        resolution: Resolution::new(1080, 1920),
+        fps: 60,
+        bitrate_bps: 8_000_000,
+        clock_origin_us: Some(1_000_000),
+        ..PipelineConfig::default()
+    };
+    let mut cap = AndroidCaptureBackend::new_at(&cfg, t0);
+    let _ = drain_host_encoder_commands_at(t0);
+
+    // 正常负偏移 -12,000us -> timestamp_us = 1_100_000 - 12_000 = 1_088_000 -> rel = 88_000
+    push_host_encoded_frame_with_timestamp_at(sample_packet(1, true), true, -12_000, 1_100_000, t0);
+    let f1 = cap
+        .next_frame_at(Duration::from_millis(5), t0)
+        .expect("f1 ok")
+        .expect("f1 present");
+    assert_eq!(f1.timestamp, Timestamp(88_000));
+
+    // 正偏移 (+500) 归零 -> rel = 110_000
+    push_host_encoded_frame_with_timestamp_at(sample_packet(2, false), false, 500, 1_110_000, t0);
+    let f2 = cap
+        .next_frame_at(Duration::from_millis(5), t0)
+        .expect("f2 ok")
+        .expect("f2 present");
+    assert_eq!(f2.timestamp, Timestamp(110_000));
+
+    // 超出 MAX_PTS_LAG_US (-2_000_000) 与 i64::MIN 安全归零且零溢出
+    push_host_encoded_frame_with_timestamp_at(
+        sample_packet(3, false),
+        false,
+        -2_000_000,
+        1_120_000,
+        t0,
+    );
+    push_host_encoded_frame_with_timestamp_at(
+        sample_packet(4, false),
+        false,
+        i64::MIN,
+        1_130_000,
+        t0,
+    );
+    let f3 = cap
+        .next_frame_at(Duration::from_millis(5), t0)
+        .expect("f3 ok")
+        .expect("f3 present");
+    let f4 = cap
+        .next_frame_at(Duration::from_millis(5), t0)
+        .expect("f4 ok")
+        .expect("f4 present");
+    assert_eq!(f3.timestamp, Timestamp(120_000));
+    assert_eq!(f4.timestamp, Timestamp(130_000));
+
+    // 偏移抖动导致原始时间戳倒退时，`next_frame` 仍保证严格单调递增 (+1us)
+    push_host_encoded_frame_with_timestamp_at(
+        sample_packet(5, false),
+        false,
+        -50_000,
+        1_135_000,
+        t0,
+    );
+    let f5 = cap
+        .next_frame_at(Duration::from_millis(5), t0)
+        .expect("f5 ok")
+        .expect("f5 present");
+    assert_eq!(f5.timestamp, Timestamp(130_001));
+}
+
+#[test]
+fn start_hevc_folds_preceding_stop_while_start_h264_preserves_stop() {
+    let _guard = host_queue_test_lock();
+    reset_host_queues();
+    let t0 = Instant::now();
+
+    // 模拟从 H.264 切换到 HEVC：旧 Stop 仍在队列中，新 Start(hevc) 必须折叠掉前置 Stop 防 900ms 抢锁
+    push_encoder_command_at(HostEncoderCommand::Stop, t0);
+    let hevc_cfg = PipelineConfig {
+        codec: Codec::Hevc,
+        resolution: Resolution::new(1080, 1920),
+        fps: 60,
+        bitrate_bps: 8_000_000,
+        ..PipelineConfig::default()
+    };
+    let _hevc_cap = AndroidCaptureBackend::new_at(&hevc_cfg, t0);
+    let cmds = drain_host_encoder_commands_at(t0);
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        HostEncoderCommand::Start { codec: "hevc", .. }
+    ));
+
+    // 模拟从 HEVC 回退 H.264：必须保留前置 Stop，确保 Kotlin 强制重建编码器并重绑 Surface 吐出首帧 IDR
+    push_encoder_command_at(HostEncoderCommand::Stop, t0);
+    let h264_cfg = PipelineConfig {
+        codec: Codec::H264,
+        resolution: Resolution::new(1080, 1920),
+        fps: 60,
+        bitrate_bps: 8_000_000,
+        ..PipelineConfig::default()
+    };
+    let _h264_cap = AndroidCaptureBackend::new_at(&h264_cfg, t0);
+    let fb_cmds = drain_host_encoder_commands_at(t0);
+    assert_eq!(fb_cmds.len(), 2);
+    assert!(matches!(fb_cmds[0], HostEncoderCommand::Stop));
+    assert!(matches!(
+        fb_cmds[1],
+        HostEncoderCommand::Start { codec: "h264", .. }
+    ));
+}
+
+#[test]
+fn hevc_codec_mismatch_ignores_pre_drain_bleed_and_recovers_via_non_fatal_timeout() {
+    let _guard = host_queue_test_lock();
+    reset_host_queues();
+    let t0 = Instant::now();
+    let hevc_cfg = PipelineConfig {
+        codec: Codec::Hevc,
+        resolution: Resolution::new(1080, 1920),
+        fps: 60,
+        bitrate_bps: 8_000_000,
+        ..PipelineConfig::default()
+    };
+    let mut cap = AndroidCaptureBackend::new_at(&hevc_cfg, t0);
+    let mut enc = AndroidPassthroughEncoder::new(Codec::Hevc);
+
+    // 1. Kotlin 尚未 drain Start(hevc) 前，旧编码器吐出 H.264 IDR：
+    //    必须丢弃防污染队列，且绝不置位 saw_mismatched_keyframe。
+    push_host_encoded_frame_with_timestamp_at(real_h264_idr(1), true, 0, 1_000, t0);
+    assert!(cap
+        .next_frame_at(Duration::from_millis(1), t0 + Duration::from_secs(5))
+        .expect("ok")
+        .is_none());
+
+    // 2. Kotlin drain Start(hevc) 后若慢启动（未收到任何 H.264 错配帧）：超 1.4s 也不得误触发哨兵。
+    let t_drain = t0 + Duration::from_millis(5);
+    let _ = drain_host_encoder_commands_at(t_drain);
+    assert!(cap
+        .next_frame_at(
+            Duration::from_millis(1),
+            t_drain + CODEC_MISMATCH_GRACE + Duration::from_secs(1),
+        )
+        .expect("ok")
+        .is_none());
+
+    // 3. Kotlin 静默回退到 H.264 并在 drain 之后送入 H.264 IDR：
+    //    宽限期内仍等待（不误杀），满 CODEC_MISMATCH_GRACE 后产出哨兵帧且不推进 last_rel_us，
+    //    encode 返回非致命 Error::Timeout 驱动 host_bridge 熔断切回 H.264。
+    push_host_encoded_frame_with_timestamp_at(
+        real_h264_idr(2),
+        true,
+        0,
+        2_000,
+        t_drain + Duration::from_millis(50),
+    );
+    assert!(cap
+        .next_frame_at(
+            Duration::from_millis(1),
+            t_drain + CODEC_MISMATCH_GRACE - Duration::from_millis(1),
+        )
+        .expect("ok")
+        .is_none());
+
+    let sentinel = cap
+        .next_frame_at(Duration::from_millis(1), t_drain + CODEC_MISMATCH_GRACE)
+        .expect("ok")
+        .expect("mismatch sentinel present");
+    assert_eq!(cap.last_rel_us, 0, "哨兵帧不得推进 last_rel_us");
+    let err = enc
+        .encode(&sentinel, false, Timestamp(u32::MAX))
+        .expect_err("sentinel must return non-fatal timeout");
+    assert!(matches!(err, rc_types::Error::Timeout(_)));
+    assert!(!err.is_fatal(), "必须非致命，避免杀死整条管线");
+
+    // 4. 若在宽限前/后收到真实 HEVC IDR（即使省略 VPS），立即消警并正常放行。
+    let hevc_payload = real_hevc_idr(9, false);
+    push_host_encoded_frame_with_timestamp_at(
+        hevc_payload.clone(),
+        true,
+        0,
+        3_000,
+        t_drain + Duration::from_millis(100),
+    );
+    let real_frame = cap
+        .next_frame_at(Duration::from_millis(1), t_drain + Duration::from_secs(5))
+        .expect("ok")
+        .expect("real hevc frame");
+    let encoded = enc
+        .encode(&real_frame, false, Timestamp(u32::MAX))
+        .expect("real hevc frame encodes cleanly");
+    assert!(encoded.is_keyframe);
+    assert_eq!(encoded.data, hevc_payload);
+}
+
+#[test]
+fn h264_pipeline_rejects_stale_hevc_idr_without_vps_and_reset_clears_codec_state() {
+    let _guard = host_queue_test_lock();
+    reset_host_queues();
+    let t0 = Instant::now();
+    let h264_cfg = PipelineConfig {
+        codec: Codec::H264,
+        resolution: Resolution::new(1080, 1920),
+        fps: 60,
+        bitrate_bps: 8_000_000,
+        ..PipelineConfig::default()
+    };
+    let mut cap = AndroidCaptureBackend::new_at(&h264_cfg, t0);
+    let _ = drain_host_encoder_commands_at(t0);
+
+    // 残留的无 VPS HEVC IDR 及其后续 P 帧必须被拦截，不得混入 H.264 管线
+    push_host_encoded_frame_with_timestamp_at(real_hevc_idr(1, false), true, 0, 1_000, t0);
+    push_host_encoded_frame_with_timestamp_at(sample_packet(2, false), false, 0, 2_000, t0);
+    assert!(cap
+        .next_frame_at(Duration::from_millis(1), t0 + Duration::from_secs(5))
+        .expect("ok")
+        .is_none());
+
+    // 真正 H.264 IDR 到达后立刻恢复出帧
+    let h264_payload = real_h264_idr(3);
+    push_host_encoded_frame_with_timestamp_at(h264_payload.clone(), true, 0, 3_000, t0);
+    let frame = cap
+        .next_frame_at(Duration::from_millis(1), t0)
+        .expect("ok")
+        .expect("h264 frame present");
+    let mut enc = AndroidPassthroughEncoder::new(Codec::H264);
+    assert_eq!(
+        enc.encode(&frame, false, Timestamp(u32::MAX))
+            .expect("ok")
+            .data,
+        h264_payload
+    );
+
+    // reset_host_queues 必须复位所有新增编解码状态字段
+    reset_host_queues();
+    {
+        let fq = frame_queue().0.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(fq.expected_codec, Codec::H264);
+        assert_eq!(fq.start_epoch, 0);
+        assert!(fq.start_drained_at.is_none());
+        assert!(!fq.saw_mismatched_keyframe);
+        assert!(!fq.saw_matched_keyframe);
+    }
+    {
+        let cmds = encoder_cmds().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(cmds.pending_start_epoch.is_none());
+    }
 }

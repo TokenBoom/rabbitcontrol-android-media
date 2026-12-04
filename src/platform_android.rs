@@ -14,9 +14,7 @@ use rc_client_core::platform::{
 use rc_client_core::proxy::{ProxyConfig, ProxyMode, ProxyProtocol};
 use rc_decode::Decoder;
 use rc_encode::Encoder;
-use rc_pipeline::{
-    ChromaSubsampling, CodecCapability, LatencyTier, PipelineConfig, PlatformMediaProvider,
-};
+use rc_pipeline::{CodecCapability, PipelineConfig, PlatformMediaProvider};
 use rc_render::Renderer;
 use rc_session::ClipboardBackend;
 use rc_types::{Resolution, Result};
@@ -25,7 +23,59 @@ use crate::host_android::{
     self, AndroidCaptureBackend, AndroidInputInjector, AndroidPassthroughEncoder,
 };
 use crate::ndk_audio::AAudioPlayer;
-use crate::ndk_media::{probed_decode_capabilities, AndroidSurfaceDecoder, AndroidSurfaceRenderer};
+use crate::ndk_media::{
+    probed_decode_capabilities, probed_encode_capabilities, supports_hardware_hevc_encoder,
+    AndroidSurfaceDecoder, AndroidSurfaceRenderer,
+};
+
+/// Maximum raw JPEG size accepted for host wallpaper previews.
+///
+/// Matches the controller-side wire gate in `rc-client-core/src/session_bridge/display_ctrl.rs`
+/// (`data_base64.len() <= 90_000`), which corresponds to `floor(90_000 / 4) * 3 = 67_500` raw bytes.
+pub const MAX_WIRE_WALLPAPER_BYTES: usize = 67_500;
+
+static HOST_WALLPAPER_JPEG: OnceLock<RwLock<Option<Vec<u8>>>> = OnceLock::new();
+
+fn host_wallpaper_jpeg() -> &'static RwLock<Option<Vec<u8>>> {
+    HOST_WALLPAPER_JPEG.get_or_init(|| RwLock::new(None))
+}
+
+fn is_valid_wallpaper_jpeg(bytes: &[u8]) -> bool {
+    (4..=MAX_WIRE_WALLPAPER_BYTES).contains(&bytes.len()) && bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
+/// Caches or clears the low-resolution JPEG preview returned by `capture_wallpaper_jpeg`.
+///
+/// - `None` clears the cache and returns `true`.
+/// - `Some(bytes)` validates non-empty JPEG magic and `<= MAX_WIRE_WALLPAPER_BYTES`; invalid
+///   inputs return `false` without clobbering any previously cached preview.
+pub fn set_host_wallpaper_jpeg(data: Option<Vec<u8>>) -> bool {
+    match data {
+        None => {
+            *host_wallpaper_jpeg()
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            true
+        }
+        Some(bytes) => {
+            if !is_valid_wallpaper_jpeg(&bytes) {
+                return false;
+            }
+            *host_wallpaper_jpeg()
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+            true
+        }
+    }
+}
+
+/// Returns a clone of the cached Android host preview JPEG, if populated.
+pub fn cached_host_wallpaper_jpeg() -> Option<Vec<u8>> {
+    host_wallpaper_jpeg()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 #[derive(Default)]
 struct ClipboardState {
@@ -97,24 +147,15 @@ impl PlatformMediaProvider for AndroidMediaProvider {
         Some(host_android::host_clock_us())
     }
 
-    // `supports_hevc()` gates host-side HEVC encoding in `host_bridge.rs`. Android's
-    // `HostScreenEncoder` currently emits H.264 Annex-B only, whereas client-side HEVC/AV1
-    // hardware decoding is advertised independently through `decode_capabilities()`.
+    // `supports_hevc()` gates host-side HEVC encoding in `host_bridge.rs`. Return `true` only when
+    // the APK explicitly reported a hardware HEVC encoder candidate (`encoder: true && hardware: true`);
+    // older decoder-only APKs automatically stay H.264-only.
     fn supports_hevc(&self) -> bool {
-        false
+        supports_hardware_hevc_encoder()
     }
 
     fn encode_capabilities(&self) -> Vec<CodecCapability> {
-        vec![CodecCapability {
-            codec: rc_encode::Codec::H264,
-            hardware: true,
-            max_width: 3840,
-            max_height: 2160,
-            max_pixel_rate: 280_000_000,
-            screen_content_tools: false,
-            chroma: ChromaSubsampling::Yuv420,
-            latency_tier: LatencyTier::UltraLow,
-        }]
+        probed_encode_capabilities()
     }
 
     fn decode_capabilities(&self) -> Vec<CodecCapability> {
@@ -125,18 +166,27 @@ impl PlatformMediaProvider for AndroidMediaProvider {
         &self,
         cfg: &PipelineConfig,
     ) -> Result<(Box<dyn CaptureBackend>, &'static str)> {
+        if !host_codec_supported(cfg.codec) {
+            return Err(rc_types::Error::InvalidConfig(format!(
+                "Android HostScreenEncoder does not support requested codec {}",
+                cfg.codec.as_str()
+            )));
+        }
         let cap = AndroidCaptureBackend::new(cfg);
         Ok((Box::new(cap), "mediaprojection"))
     }
 
     fn create_encoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Encoder>, &'static str)> {
-        if cfg.codec != rc_encode::Codec::H264 {
+        if !host_codec_supported(cfg.codec) {
             return Err(rc_types::Error::InvalidConfig(format!(
-                "Android HostScreenEncoder only supports H.264, requested {}",
+                "Android HostScreenEncoder does not support requested codec {}",
                 cfg.codec.as_str()
             )));
         }
-        Ok((Box::new(AndroidPassthroughEncoder), "mediacodec-enc"))
+        Ok((
+            Box::new(AndroidPassthroughEncoder::new(cfg.codec)),
+            "mediacodec-enc",
+        ))
     }
 
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
@@ -218,6 +268,23 @@ impl ClientPlatformHooks for AndroidPlatformHooks {
 
     fn device_hardware_info(&self) -> DeviceHardwareInfo {
         DEVICE_HARDWARE_INFO.get().cloned().unwrap_or_default()
+    }
+
+    // Served from the JPEG preview cached by Kotlin's `HostWallpaperCapture` (system wallpaper,
+    // disk cache, or MediaProjection first-frame fallback). Note: on Android 13+ cold starts with
+    // no disk cache, if a controller connects before `onMediaProjectionReady` finishes capturing
+    // its first preview (400-900ms), this single-shot hook returns `None` for that first connect
+    // and succeeds on subsequent reconnects/sessions.
+    fn capture_wallpaper_jpeg(&self, _max_width: u32, _max_height: u32) -> Option<Vec<u8>> {
+        cached_host_wallpaper_jpeg()
+    }
+}
+
+fn host_codec_supported(codec: rc_encode::Codec) -> bool {
+    match codec {
+        rc_encode::Codec::H264 => true,
+        rc_encode::Codec::Hevc => supports_hardware_hevc_encoder(),
+        rc_encode::Codec::Av1 => false,
     }
 }
 
@@ -497,6 +564,8 @@ mod tests {
     #[test]
     fn host_encode_is_h264_only_while_client_decode_advertises_hevc_and_av1() {
         let _guard = crate::ndk_media::media_test_lock();
+        let _queue_guard = crate::host_android::host_queue_test_lock();
+        let prev_cands = crate::ndk_media::get_codec_candidates();
         let prev_pref = crate::ndk_media::prefer_hardware_decode();
         crate::ndk_media::set_prefer_hardware_decode(true);
         set_codec_candidates(vec![
@@ -540,12 +609,15 @@ mod tests {
             ..Default::default()
         };
         assert!(provider.create_encoder(&cfg).is_ok());
+        assert!(provider.create_capture(&cfg).is_ok());
 
         cfg.codec = Codec::Hevc;
         assert!(provider.create_encoder(&cfg).is_err());
+        assert!(provider.create_capture(&cfg).is_err());
 
         cfg.codec = Codec::Av1;
         assert!(provider.create_encoder(&cfg).is_err());
+        assert!(provider.create_capture(&cfg).is_err());
 
         let dec_codecs: Vec<Codec> = provider
             .decode_capabilities()
@@ -555,7 +627,139 @@ mod tests {
         assert!(dec_codecs.contains(&Codec::Av1));
         assert!(dec_codecs.contains(&Codec::Hevc));
         assert!(dec_codecs.contains(&Codec::H264));
+
         crate::ndk_media::set_prefer_hardware_decode(prev_pref);
+        set_codec_candidates(prev_cands);
+    }
+
+    #[test]
+    fn host_encode_enables_hevc_when_hw_encoder_present_and_rejects_av1_and_sw_hevc() {
+        let _guard = crate::ndk_media::media_test_lock();
+        let _queue_guard = crate::host_android::host_queue_test_lock();
+        let prev_cands = crate::ndk_media::get_codec_candidates();
+
+        // Software HEVC encoder only -> stays H.264-only
+        set_codec_candidates(vec![CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.android.hevc.encoder".to_string(),
+            hardware: false,
+            low_latency: false,
+            max_width: 3840,
+            max_height: 2160,
+            encoder: true,
+        }]);
+        let provider = AndroidMediaProvider;
+        assert!(!provider.supports_hevc());
+        assert_eq!(provider.encode_capabilities().len(), 1);
+        assert_eq!(provider.encode_capabilities()[0].codec, Codec::H264);
+
+        // Hardware HEVC + AV1 + H.264 encoders -> enables HEVC + H.264, rejects AV1
+        set_codec_candidates(vec![
+            CodecCandidate {
+                codec: "av1".to_string(),
+                name: "c2.qti.av1.encoder".to_string(),
+                hardware: true,
+                low_latency: true,
+                max_width: 3840,
+                max_height: 2160,
+                encoder: true,
+            },
+            CodecCandidate {
+                codec: "hevc".to_string(),
+                name: "c2.qti.hevc.encoder".to_string(),
+                hardware: true,
+                low_latency: false,
+                max_width: 4096,
+                max_height: 2176,
+                encoder: true,
+            },
+            CodecCandidate {
+                codec: "h264".to_string(),
+                name: "c2.qti.avc.encoder".to_string(),
+                hardware: true,
+                low_latency: false,
+                max_width: 3840,
+                max_height: 2160,
+                encoder: true,
+            },
+        ]);
+        assert!(provider.supports_hevc());
+        let enc_caps = provider.encode_capabilities();
+        assert!(enc_caps
+            .iter()
+            .any(|c| c.codec == Codec::Hevc && c.hardware));
+        assert!(enc_caps
+            .iter()
+            .any(|c| c.codec == Codec::H264 && c.hardware));
+        assert!(!enc_caps.iter().any(|c| c.codec == Codec::Av1));
+
+        let hevc_cfg = PipelineConfig {
+            codec: Codec::Hevc,
+            ..Default::default()
+        };
+        let (enc, label) = provider.create_encoder(&hevc_cfg).expect("hevc encoder ok");
+        assert_eq!(label, "mediacodec-enc");
+        assert_eq!(enc.capabilities().codec, Codec::Hevc);
+        assert_eq!(enc.capabilities().profiles, &[1]);
+        assert!(provider.create_capture(&hevc_cfg).is_ok());
+
+        let av1_cfg = PipelineConfig {
+            codec: Codec::Av1,
+            ..Default::default()
+        };
+        assert!(provider.create_encoder(&av1_cfg).is_err());
+        assert!(provider.create_capture(&av1_cfg).is_err());
+
+        set_codec_candidates(prev_cands);
+    }
+
+    #[test]
+    fn host_wallpaper_jpeg_validates_wire_limit_and_survives_reset_host_queues() {
+        let _guard = crate::ndk_media::media_test_lock();
+        let _queue_guard = crate::host_android::host_queue_test_lock();
+        assert!(set_host_wallpaper_jpeg(None));
+        assert!(AndroidPlatformHooks
+            .capture_wallpaper_jpeg(640, 400)
+            .is_none());
+
+        // Exact wire limit (67,500 B -> 90,000 base64 chars) is accepted
+        let mut max_ok = vec![0x00u8; MAX_WIRE_WALLPAPER_BYTES];
+        max_ok[0] = 0xFF;
+        max_ok[1] = 0xD8;
+        max_ok[2] = 0xFF;
+        max_ok[3] = 0xE0;
+        assert!(set_host_wallpaper_jpeg(Some(max_ok.clone())));
+        assert_eq!(
+            AndroidPlatformHooks.capture_wallpaper_jpeg(640, 400),
+            Some(max_ok.clone())
+        );
+
+        // Oversized (67,501 B), empty, short, and non-JPEG are rejected without clobbering cache
+        let mut oversized = vec![0x00u8; MAX_WIRE_WALLPAPER_BYTES + 1];
+        oversized[0] = 0xFF;
+        oversized[1] = 0xD8;
+        oversized[2] = 0xFF;
+        assert!(!set_host_wallpaper_jpeg(Some(oversized)));
+        assert!(!set_host_wallpaper_jpeg(Some(Vec::new())));
+        assert!(!set_host_wallpaper_jpeg(Some(vec![0xFF, 0xD8, 0xFF])));
+        assert!(!set_host_wallpaper_jpeg(Some(vec![0x89, b'P', b'N', b'G'])));
+        assert_eq!(
+            AndroidPlatformHooks.capture_wallpaper_jpeg(640, 400),
+            Some(max_ok.clone())
+        );
+
+        // `reset_host_queues()` (called by `start_host` after Kotlin `prewarm`) must NOT clear wallpaper
+        host_android::reset_host_queues();
+        assert_eq!(
+            AndroidPlatformHooks.capture_wallpaper_jpeg(640, 400),
+            Some(max_ok)
+        );
+
+        // Explicit `None` clears the cache
+        assert!(set_host_wallpaper_jpeg(None));
+        assert!(AndroidPlatformHooks
+            .capture_wallpaper_jpeg(640, 400)
+            .is_none());
     }
 
     #[test]

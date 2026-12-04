@@ -14,7 +14,8 @@ use rc_client_core::app_prefs::{ConnectionMode, DEFAULT_BITRATE_BPS, DEFAULT_FPS
 use rc_client_core::auth_client::{save_auth_session, AuthSessionManager, StoredAuthSession};
 use rc_client_core::cert_manager::CertManager;
 use rc_client_core::codec_selector::{
-    cached_or_platform_decode_caps, default_hardware_caps_cache_path, save_hardware_caps_cache,
+    cached_or_platform_decode_caps, cached_or_platform_encode_caps,
+    default_hardware_caps_cache_path, save_hardware_caps_cache,
     trigger_default_hardware_caps_probe, HardwareCapsCacheEntry, HardwareCapsCacheKey,
 };
 use rc_client_core::config_paths::{acquire_file_lock, ENV_CONFIG_DIR};
@@ -161,10 +162,10 @@ fn configure_rc_config_dir(files_dir: &std::path::Path) {
     }
 }
 
-/// Persists Android's already-probed MediaCodec capabilities to `hardware-caps-cache.json`
-/// under `files_dir` and warms `rc_client_core::codec_selector`'s process store before any
-/// session connects, preventing cold-start sessions from falling back to H.264-only when
-/// `platform_supports_hevc()` (host-encode gate) returns `false`.
+/// Persists Android's already-probed MediaCodec encode/decode capabilities to
+/// `hardware-caps-cache.json` under `files_dir` and warms `rc_client_core::codec_selector`'s
+/// process store before any session connects so cold-start sessions immediately see accurate
+/// hardware capabilities on both host and controller sides.
 fn warm_hardware_caps_cache(files_dir: &std::path::Path) {
     configure_rc_config_dir(files_dir);
     let enc = rc_pipeline::platform_encode_capabilities();
@@ -172,7 +173,7 @@ fn warm_hardware_caps_cache(files_dir: &std::path::Path) {
     let refinement = rc_pipeline::platform_refinement_capability();
     let entry = HardwareCapsCacheEntry::new(
         HardwareCapsCacheKey::current_default(),
-        enc,
+        enc.clone(),
         dec.clone(),
         refinement,
     );
@@ -180,7 +181,7 @@ fn warm_hardware_caps_cache(files_dir: &std::path::Path) {
     let _ = save_hardware_caps_cache(&cache_path, &entry);
     // Initializes `PROCESS_HW_CAPS_STORE` synchronously from the freshly written cache file,
     // or triggers an async refresh if the store was already populated earlier with stale caps.
-    if cached_or_platform_decode_caps(true) != dec {
+    if cached_or_platform_decode_caps(true) != dec || cached_or_platform_encode_caps(true) != enc {
         let _ = trigger_default_hardware_caps_probe();
     }
 }

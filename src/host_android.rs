@@ -1,6 +1,7 @@
-//! Android Host-mode capture, passthrough H.264 hardware encoder bridge, and remote input queue.
+//! Android Host-mode capture, passthrough H.264/HEVC hardware encoder bridge, and remote input queue.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,10 @@ const MAX_FRAME_QUEUE: usize = 16;
 const MAX_CMD_QUEUE: usize = 32;
 const MAX_INPUT_QUEUE: usize = 256;
 const REQUEST_IDR_COOLDOWN: Duration = Duration::from_millis(350);
+const MAX_PTS_LAG_US: i64 = 1_000_000;
+/// Grace window after Kotlin polls `HostEncoderCommand::Start { codec: "hevc" }` before a
+/// mismatched H.264 keyframe (with no matching HEVC keyframe) triggers non-fatal timeout fallback.
+const CODEC_MISMATCH_GRACE: Duration = Duration::from_millis(1_400);
 const PIXEL_SCROLL_STEP_PX: i32 = 24;
 const WHEEL_ACCUM_RESET_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -121,6 +126,11 @@ struct FrameQueueState {
     /// 一旦因队满丢弃过非关键帧（或新会话刚启动等待首个 IDR），置为 `true`：
     /// 丢弃所有后续非关键帧，直到真正 `is_keyframe == true` 的关键帧到达才清除并恢复入队。
     drop_until_keyframe: bool,
+    expected_codec: Codec,
+    start_epoch: u64,
+    start_drained_at: Option<Instant>,
+    saw_mismatched_keyframe: bool,
+    saw_matched_keyframe: bool,
 }
 
 struct EncoderCmdState {
@@ -128,9 +138,16 @@ struct EncoderCmdState {
     last_idr_requested_at: Option<Instant>,
     idr_deferred: bool,
     idr_deferred_at: Option<Instant>,
+    pending_start_epoch: Option<u64>,
 }
 
+/// Marker attached to a sentinel `CapturedFrame` when Kotlin's encoder silently fell back from
+/// HEVC to H.264 so `AndroidPassthroughEncoder::encode` returns a non-fatal `Error::Timeout`
+/// that trips `host_bridge::check_encode_overload_fallback()`.
+struct CodecMismatchSentinel;
+
 static CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
+static NEXT_START_EPOCH: AtomicU64 = AtomicU64::new(1);
 static SCREEN_METRICS: OnceLock<Mutex<(u32, u32)>> = OnceLock::new();
 static FRAME_QUEUE: OnceLock<(Mutex<FrameQueueState>, Condvar)> = OnceLock::new();
 static ENCODER_CMDS: OnceLock<Mutex<EncoderCmdState>> = OnceLock::new();
@@ -151,6 +168,7 @@ pub enum HostEncoderCommand {
         height: u32,
         fps: u32,
         bitrate_bps: u32,
+        codec: &'static str,
     },
     Stop,
     SetBitrate {
@@ -192,6 +210,11 @@ fn frame_queue() -> &'static (Mutex<FrameQueueState>, Condvar) {
             Mutex::new(FrameQueueState {
                 packets: VecDeque::with_capacity(MAX_FRAME_QUEUE),
                 drop_until_keyframe: false,
+                expected_codec: Codec::H264,
+                start_epoch: 0,
+                start_drained_at: None,
+                saw_mismatched_keyframe: false,
+                saw_matched_keyframe: false,
             }),
             Condvar::new(),
         )
@@ -205,6 +228,7 @@ fn encoder_cmds() -> &'static Mutex<EncoderCmdState> {
             last_idr_requested_at: None,
             idr_deferred: false,
             idr_deferred_at: None,
+            pending_start_epoch: None,
         })
     })
 }
@@ -241,6 +265,11 @@ pub fn reset_host_queues() {
         let mut fq = frame_queue().0.lock().unwrap_or_else(|e| e.into_inner());
         fq.packets.clear();
         fq.drop_until_keyframe = false;
+        fq.expected_codec = Codec::H264;
+        fq.start_epoch = 0;
+        fq.start_drained_at = None;
+        fq.saw_mismatched_keyframe = false;
+        fq.saw_matched_keyframe = false;
     }
     {
         let mut cmds = encoder_cmds().lock().unwrap_or_else(|e| e.into_inner());
@@ -248,6 +277,7 @@ pub fn reset_host_queues() {
         cmds.last_idr_requested_at = None;
         cmds.idr_deferred = false;
         cmds.idr_deferred_at = None;
+        cmds.pending_start_epoch = None;
     }
     {
         let mut input = input_events().lock().unwrap_or_else(|e| e.into_inner());
@@ -274,10 +304,18 @@ fn enqueue_cmd_bounded(queue: &mut VecDeque<HostEncoderCommand>, cmd: HostEncode
 }
 
 fn push_encoder_command(cmd: HostEncoderCommand) {
-    push_encoder_command_at(cmd, Instant::now());
+    push_encoder_command_with_epoch(cmd, None, Instant::now());
 }
 
 pub(crate) fn push_encoder_command_at(cmd: HostEncoderCommand, now: Instant) {
+    push_encoder_command_with_epoch(cmd, None, now);
+}
+
+pub(crate) fn push_encoder_command_with_epoch(
+    cmd: HostEncoderCommand,
+    start_epoch: Option<u64>,
+    now: Instant,
+) {
     let mut state = encoder_cmds().lock().unwrap_or_else(|e| e.into_inner());
     match cmd {
         HostEncoderCommand::RequestIdr => {
@@ -303,20 +341,30 @@ pub(crate) fn push_encoder_command_at(cmd: HostEncoderCommand, now: Instant) {
             state.last_idr_requested_at = Some(now);
             enqueue_cmd_bounded(&mut state.queue, HostEncoderCommand::RequestIdr);
         }
-        HostEncoderCommand::Start { .. } => {
+        HostEncoderCommand::Start { codec, .. } => {
             // Start 本身会启动新编码器或立刻在 Kotlin 侧触发 IDR，移除冗余前置 RequestIdr 并重置冷却。
             state
                 .queue
                 .retain(|c| !matches!(c, HostEncoderCommand::RequestIdr));
+            // 切换到非 H.264（HEVC）时折叠同批未消费的前置 Stop，避免 Kotlin `HostManager`
+            // 收到 Stop 后触发异步 `captureScreenPreviewJpeg` 持锁阻塞 900ms；
+            // 回退到 H.264 时保留前置 Stop，确保在 Kotlin 静默回退后强制重建编码器并重绑 Surface 立即出首帧 IDR。
+            if codec != "h264" {
+                state
+                    .queue
+                    .retain(|c| !matches!(c, HostEncoderCommand::Stop));
+            }
             state.last_idr_requested_at = Some(now);
             state.idr_deferred = false;
             state.idr_deferred_at = None;
+            state.pending_start_epoch = start_epoch;
             enqueue_cmd_bounded(&mut state.queue, cmd);
         }
         HostEncoderCommand::Stop => {
             state.last_idr_requested_at = None;
             state.idr_deferred = false;
             state.idr_deferred_at = None;
+            state.pending_start_epoch = None;
             enqueue_cmd_bounded(&mut state.queue, cmd);
         }
         HostEncoderCommand::SetBitrate { bps } => {
@@ -342,24 +390,50 @@ pub fn drain_host_encoder_commands() -> Vec<HostEncoderCommand> {
 }
 
 pub(crate) fn drain_host_encoder_commands_at(now: Instant) -> Vec<HostEncoderCommand> {
-    let mut state = encoder_cmds().lock().unwrap_or_else(|e| e.into_inner());
-    if state.idr_deferred
-        && state
-            .last_idr_requested_at
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= REQUEST_IDR_COOLDOWN)
-    {
-        state.idr_deferred = false;
-        state.idr_deferred_at = None;
-        state.last_idr_requested_at = Some(now);
-        if !state
-            .queue
-            .iter()
-            .any(|c| matches!(c, HostEncoderCommand::RequestIdr))
+    let (cmds, drained_epoch) = {
+        let mut state = encoder_cmds().lock().unwrap_or_else(|e| e.into_inner());
+        if state.idr_deferred
+            && state
+                .last_idr_requested_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= REQUEST_IDR_COOLDOWN)
         {
-            enqueue_cmd_bounded(&mut state.queue, HostEncoderCommand::RequestIdr);
+            state.idr_deferred = false;
+            state.idr_deferred_at = None;
+            state.last_idr_requested_at = Some(now);
+            if !state
+                .queue
+                .iter()
+                .any(|c| matches!(c, HostEncoderCommand::RequestIdr))
+            {
+                enqueue_cmd_bounded(&mut state.queue, HostEncoderCommand::RequestIdr);
+            }
+        }
+        let cmds: Vec<HostEncoderCommand> = state.queue.drain(..).collect();
+        let last_lifecycle_is_start = cmds
+            .iter()
+            .rev()
+            .find(|c| {
+                matches!(
+                    c,
+                    HostEncoderCommand::Start { .. } | HostEncoderCommand::Stop
+                )
+            })
+            .is_some_and(|c| matches!(c, HostEncoderCommand::Start { .. }));
+        let drained_epoch = if last_lifecycle_is_start {
+            state.pending_start_epoch.take()
+        } else {
+            None
+        };
+        (cmds, drained_epoch)
+    };
+    // 严格在释放 ENCODER_CMDS 锁之后更新 FRAME_QUEUE，保持全局零嵌套锁，并按 epoch 防过期覆盖。
+    if let Some(ep) = drained_epoch {
+        let mut fq = frame_queue().0.lock().unwrap_or_else(|e| e.into_inner());
+        if fq.start_epoch == ep {
+            fq.start_drained_at = Some(now);
         }
     }
-    state.queue.drain(..).collect()
+    cmds
 }
 
 pub fn drain_host_input_events() -> Vec<HostInputCommand> {
@@ -428,29 +502,77 @@ enum FramePushPostAction {
 }
 
 pub fn push_host_encoded_frame(data: Vec<u8>, is_keyframe: bool) {
-    push_host_encoded_frame_at(data, is_keyframe, Instant::now());
+    push_host_encoded_frame_with_timestamp(data, is_keyframe, 0);
 }
 
+pub fn push_host_encoded_frame_with_timestamp(
+    data: Vec<u8>,
+    is_keyframe: bool,
+    timestamp_delta_us: i64,
+) {
+    push_host_encoded_frame_with_timestamp_at(
+        data,
+        is_keyframe,
+        timestamp_delta_us,
+        host_clock_us(),
+        Instant::now(),
+    );
+}
+
+#[cfg(test)]
 pub(crate) fn push_host_encoded_frame_at(data: Vec<u8>, is_keyframe: bool, now: Instant) {
+    push_host_encoded_frame_with_timestamp_at(data, is_keyframe, 0, host_clock_us(), now);
+}
+
+pub(crate) fn push_host_encoded_frame_with_timestamp_at(
+    data: Vec<u8>,
+    is_keyframe: bool,
+    timestamp_delta_us: i64,
+    clock_us: u64,
+    now: Instant,
+) {
     if data.is_empty() {
         return;
     }
+    let detected_codec = if is_keyframe {
+        crate::annexb::detect_keyframe_codec(&data)
+    } else {
+        None
+    };
+    let lag_us: u64 = if (-MAX_PTS_LAG_US..=0).contains(&timestamp_delta_us) {
+        timestamp_delta_us.unsigned_abs()
+    } else {
+        0
+    };
     let pkt = AndroidEncodedPacket {
         data,
         is_keyframe,
-        timestamp_us: host_clock_us(),
+        timestamp_us: clock_us.saturating_sub(lag_us),
     };
     let post_action = {
         let (lock, cvar) = frame_queue();
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if is_keyframe {
-            if state.drop_until_keyframe || state.packets.len() >= MAX_FRAME_QUEUE {
+            if detected_codec.is_some_and(|actual| actual != state.expected_codec) {
+                // 拦截跨编解码切换瞬间残留的旧编解码器关键帧，或 Kotlin 运行时静默回退产生的错配帧。
+                // 仅在 Kotlin 已领走最新 Start 命令后才标记 `saw_mismatched_keyframe`，避免旧编码器尾帧误触发熔断。
                 state.packets.clear();
+                state.drop_until_keyframe = true;
+                if state.start_drained_at.is_some() {
+                    state.saw_mismatched_keyframe = true;
+                }
+                FramePushPostAction::None
+            } else {
+                if state.drop_until_keyframe || state.packets.len() >= MAX_FRAME_QUEUE {
+                    state.packets.clear();
+                }
+                state.drop_until_keyframe = false;
+                state.saw_matched_keyframe = true;
+                state.saw_mismatched_keyframe = false;
+                state.packets.push_back(pkt);
+                cvar.notify_one();
+                FramePushPostAction::ClearDeferredIdr
             }
-            state.drop_until_keyframe = false;
-            state.packets.push_back(pkt);
-            cvar.notify_one();
-            FramePushPostAction::ClearDeferredIdr
         } else if state.drop_until_keyframe {
             // 已在进入 drop_until_keyframe 的跃迁时刻（或 Start 时）触发过 IDR 请求，
             // 等待期间不再以 60Hz 重复争用 ENCODER_CMDS 锁与覆写 idr_deferred_at。
@@ -501,9 +623,10 @@ pub(crate) fn push_host_encoded_frame_at(data: Vec<u8>, is_keyframe: bool, now: 
     }
 }
 
-/// Host capture backend fed by Android MediaProjection + hardware MediaCodec H.264 encoder.
+/// Host capture backend fed by Android MediaProjection + hardware MediaCodec H.264/HEVC encoder.
 pub struct AndroidCaptureBackend {
     resolution: Resolution,
+    codec: Codec,
     clock_origin_us: u64,
     last_rel_us: u64,
     seq: u64,
@@ -511,24 +634,110 @@ pub struct AndroidCaptureBackend {
 
 impl AndroidCaptureBackend {
     pub fn new(cfg: &PipelineConfig) -> Self {
+        Self::new_at(cfg, Instant::now())
+    }
+
+    pub(crate) fn new_at(cfg: &PipelineConfig, now: Instant) -> Self {
+        let epoch = NEXT_START_EPOCH.fetch_add(1, Ordering::Relaxed);
         {
             let mut fq = frame_queue().0.lock().unwrap_or_else(|e| e.into_inner());
             fq.packets.clear();
-            // 新管线启动等待首个真 IDR，拦截旧编码器在 Start 生效前残留的尾 P 帧。
+            // 新管线启动等待首个真 IDR，拦截旧编码器在 Start 生效前残留的尾 P 帧与旧 codec 帧。
             fq.drop_until_keyframe = true;
+            fq.expected_codec = cfg.codec;
+            fq.start_epoch = epoch;
+            fq.start_drained_at = None;
+            fq.saw_mismatched_keyframe = false;
+            fq.saw_matched_keyframe = false;
         }
-        push_encoder_command(HostEncoderCommand::Start {
-            width: cfg.resolution.width.max(2),
-            height: cfg.resolution.height.max(2),
-            fps: cfg.fps.clamp(1, 120),
-            bitrate_bps: cfg.bitrate_bps.max(500_000),
-        });
+        push_encoder_command_with_epoch(
+            HostEncoderCommand::Start {
+                width: cfg.resolution.width.max(2),
+                height: cfg.resolution.height.max(2),
+                fps: cfg.fps.clamp(1, 120),
+                bitrate_bps: cfg.bitrate_bps.max(500_000),
+                codec: cfg.codec.as_str(),
+            },
+            Some(epoch),
+            now,
+        );
         Self {
             resolution: cfg.resolution,
+            codec: cfg.codec,
             clock_origin_us: cfg.clock_origin_us.unwrap_or_else(host_clock_us),
             last_rel_us: 0,
             seq: 0,
         }
+    }
+
+    pub(crate) fn next_frame_at(
+        &mut self,
+        timeout: Duration,
+        now: Instant,
+    ) -> Result<Option<CapturedFrame>> {
+        let (lock, cvar) = frame_queue();
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |s| s.packets.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pkt) = guard.packets.pop_front() {
+            drop(guard);
+
+            let raw_rel = pkt.timestamp_us.saturating_sub(self.clock_origin_us);
+            let rel_us = if self.seq == 0 {
+                raw_rel
+            } else {
+                raw_rel.max(self.last_rel_us.saturating_add(1))
+            };
+            self.last_rel_us = rel_us;
+            self.seq = self.seq.saturating_add(1);
+
+            let ts = Timestamp(u32::try_from(rel_us).unwrap_or(u32::MAX));
+            return Ok(Some(CapturedFrame {
+                texture: FrameTexture::Cpu(CpuFrame {
+                    width: 1,
+                    height: 1,
+                    format: PixelFormat::Bgra8,
+                    stride: 4,
+                    data: vec![0; 4],
+                }),
+                timestamp: ts,
+                dirty: None,
+                seq: CaptureSeq(self.seq),
+                is_repeat: false,
+                resource_guard: Some(Arc::new(pkt)),
+            }));
+        }
+
+        let emit_mismatch = self.codec != Codec::H264
+            && guard.expected_codec == self.codec
+            && guard.saw_mismatched_keyframe
+            && !guard.saw_matched_keyframe
+            && guard
+                .start_drained_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= CODEC_MISMATCH_GRACE);
+        drop(guard);
+
+        if emit_mismatch {
+            // 不推进 `self.last_rel_us`，避免干扰后续正常帧的单调时间戳基线。
+            self.seq = self.seq.saturating_add(1);
+            let ts = Timestamp(u32::try_from(self.last_rel_us).unwrap_or(u32::MAX));
+            return Ok(Some(CapturedFrame {
+                texture: FrameTexture::Cpu(CpuFrame {
+                    width: 1,
+                    height: 1,
+                    format: PixelFormat::Bgra8,
+                    stride: 4,
+                    data: vec![0; 4],
+                }),
+                timestamp: ts,
+                dirty: None,
+                seq: CaptureSeq(self.seq),
+                is_repeat: false,
+                resource_guard: Some(Arc::new(CodecMismatchSentinel)),
+            }));
+        }
+        Ok(None)
     }
 }
 
@@ -540,40 +749,7 @@ impl Drop for AndroidCaptureBackend {
 
 impl CaptureBackend for AndroidCaptureBackend {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
-        let (lock, cvar) = frame_queue();
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut guard, _) = cvar
-            .wait_timeout_while(guard, timeout, |s| s.packets.is_empty())
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(pkt) = guard.packets.pop_front() else {
-            return Ok(None);
-        };
-        drop(guard);
-
-        let raw_rel = pkt.timestamp_us.saturating_sub(self.clock_origin_us);
-        let rel_us = if self.seq == 0 {
-            raw_rel
-        } else {
-            raw_rel.max(self.last_rel_us.saturating_add(1))
-        };
-        self.last_rel_us = rel_us;
-        self.seq = self.seq.saturating_add(1);
-
-        let ts = Timestamp(u32::try_from(rel_us).unwrap_or(u32::MAX));
-        Ok(Some(CapturedFrame {
-            texture: FrameTexture::Cpu(CpuFrame {
-                width: 1,
-                height: 1,
-                format: PixelFormat::Bgra8,
-                stride: 4,
-                data: vec![0; 4],
-            }),
-            timestamp: ts,
-            dirty: None,
-            seq: CaptureSeq(self.seq),
-            is_repeat: false,
-            resource_guard: Some(Arc::new(pkt)),
-        }))
+        self.next_frame_at(timeout, Instant::now())
     }
 
     fn poll_invalidation(&mut self) -> Option<InvalidationReason> {
@@ -595,8 +771,16 @@ impl CaptureBackend for AndroidCaptureBackend {
     }
 }
 
-/// Zero-copy pass-through encoder: Android MediaCodec Surface already emitted Annex-B H.264.
-pub struct AndroidPassthroughEncoder;
+/// Zero-copy pass-through encoder: Android MediaCodec Surface already emitted Annex-B H.264/HEVC.
+pub struct AndroidPassthroughEncoder {
+    codec: Codec,
+}
+
+impl AndroidPassthroughEncoder {
+    pub fn new(codec: Codec) -> Self {
+        Self { codec }
+    }
+}
 
 impl Encoder for AndroidPassthroughEncoder {
     fn is_pre_encoded_passthrough(&self) -> bool {
@@ -609,6 +793,16 @@ impl Encoder for AndroidPassthroughEncoder {
         _force_idr: bool,
         _deadline_ts: Timestamp,
     ) -> Result<EncodedFrame> {
+        if frame
+            .resource_guard
+            .as_ref()
+            .is_some_and(|g| g.is::<CodecMismatchSentinel>())
+        {
+            // 返回非致命 `Error::Timeout`（`is_fatal() == false`），使 `HostPipeline` 累加
+            // `consecutive_encode_overloads` 并由 `host_bridge::check_encode_overload_fallback`
+            // 熔断 HEVC 自动切回 H.264，而非致命终止整条管线。
+            return Err(rc_types::Error::Timeout(Duration::from_millis(16)));
+        }
         let Some(pkt) = frame
             .resource_guard
             .as_ref()
@@ -633,12 +827,16 @@ impl Encoder for AndroidPassthroughEncoder {
     }
 
     fn capabilities(&self) -> EncoderCaps {
+        let profiles: &'static [u8] = match self.codec {
+            Codec::Hevc => &[1],
+            _ => &[66, 77, 100],
+        };
         EncoderCaps {
-            codec: Codec::H264,
+            codec: self.codec,
             hardware: true,
             max_resolution: Resolution::new(3840, 2160),
             bitstream_format: BitstreamFormat::AnnexB,
-            profiles: &[66, 77, 100],
+            profiles,
         }
     }
 
@@ -743,6 +941,14 @@ impl InputInjector for AndroidInputInjector {
     }
 
     fn set_screen_size(&mut self, _w: u32, _h: u32) {}
+}
+
+#[cfg(test)]
+pub(crate) fn host_queue_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static HOST_QUEUE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    HOST_QUEUE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

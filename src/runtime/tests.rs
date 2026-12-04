@@ -28,6 +28,9 @@ fn resolve_device_key_prefers_valid_override_and_falls_back_on_invalid() {
 #[test]
 fn close_active_session_only_preserves_epoch() {
     let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _media_guard = crate::ndk_media::media_test_lock();
+    let prev_cands = crate::ndk_media::get_codec_candidates();
+    let prev_cfg_dir = std::env::var_os(ENV_CONFIG_DIR);
     let temp_dir = std::env::temp_dir().join(format!(
         "rc-runtime-epoch-test-{}",
         SystemTime::now()
@@ -49,6 +52,11 @@ fn close_active_session_only_preserves_epoch() {
 
     rt.disconnect_session(false);
     assert_eq!(rt.session_epoch.load(Ordering::Acquire), my_epoch + 1);
+    match prev_cfg_dir {
+        Some(v) => std::env::set_var(ENV_CONFIG_DIR, v),
+        None => std::env::remove_var(ENV_CONFIG_DIR),
+    }
+    set_codec_candidates(prev_cands);
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
@@ -285,6 +293,7 @@ fn build_signal_client_options_enables_dynamic_lan_discovery_and_reflects_runtim
 #[test]
 fn signal_lifecycle_syncs_host_signal_client_without_deadlock() {
     let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _queue_guard = crate::host_android::host_queue_test_lock();
     let (rt, temp_dir) = build_isolated_test_runtime("sig-lifecycle");
     let host = HostHandle::spawn(UiHostConfig::default()).expect("spawn local host handle");
     rt.host.lock().unwrap_or_else(|e| e.into_inner()).handle = Some(host);
@@ -324,6 +333,9 @@ fn signal_lifecycle_syncs_host_signal_client_without_deadlock() {
 fn open_session_sends_explicit_takeover_after_busy_error() {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+
+    let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _queue_guard = crate::host_android::host_queue_test_lock();
 
     fn read_frame(conn: &mut TcpStream) -> Value {
         let mut header = [0; 4];
@@ -428,6 +440,7 @@ fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_f
 
     let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _media_guard = crate::ndk_media::media_test_lock();
+    let prev_cands = crate::ndk_media::get_codec_candidates();
     let prev_pref = prefer_hardware_decode();
     set_prefer_hardware_decode(true);
     register_android_hooks();
@@ -506,19 +519,142 @@ fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_f
     );
 
     let mut decode_codecs: Vec<Codec> = Vec::new();
-    for _ in 0..20 {
-        let caps = cached_or_platform_decode_caps(true);
-        decode_codecs = caps.iter().map(|c| c.codec).collect();
-        if decode_codecs.contains(&Codec::Hevc) {
+    let mut encode_codecs: Vec<Codec> = Vec::new();
+    for _ in 0..40 {
+        decode_codecs = cached_or_platform_decode_caps(true)
+            .into_iter()
+            .map(|c| c.codec)
+            .collect();
+        encode_codecs = cached_or_platform_encode_caps(true)
+            .into_iter()
+            .map(|c| c.codec)
+            .collect();
+        if decode_codecs.contains(&Codec::Hevc)
+            && decode_codecs.contains(&Codec::H264)
+            && encode_codecs == vec![Codec::H264]
+        {
             break;
         }
+        let _ = trigger_default_hardware_caps_probe();
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(decode_codecs.contains(&Codec::Hevc));
+    assert!(decode_codecs.contains(&Codec::H264));
+    assert_eq!(encode_codecs, vec![Codec::H264]);
+
+    std::env::remove_var(ENV_CONFIG_DIR);
+    set_prefer_hardware_decode(prev_pref);
+    set_codec_candidates(prev_cands);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn warm_hardware_caps_cache_refreshes_encode_caps_when_hw_hevc_encoder_is_present() {
+    use crate::ndk_media::{get_codec_candidates, CodecCandidate};
+    use rc_client_core::codec_selector::HardwareCapsStore;
+    use rc_encode::Codec;
+
+    let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _media_guard = crate::ndk_media::media_test_lock();
+    let prev_cands = get_codec_candidates();
+    let prev_pref = prefer_hardware_decode();
+    set_prefer_hardware_decode(true);
+    register_android_hooks();
+    set_codec_candidates(vec![
+        CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.qti.hevc.encoder".to_string(),
+            hardware: true,
+            low_latency: false,
+            max_width: 4096,
+            max_height: 2176,
+            encoder: true,
+        },
+        CodecCandidate {
+            codec: "av1".to_string(),
+            name: "c2.qti.av1.encoder".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 3840,
+            max_height: 2160,
+            encoder: true,
+        },
+        CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.qti.hevc.decoder.low_latency".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 4096,
+            max_height: 2176,
+            encoder: false,
+        },
+        CodecCandidate {
+            codec: "h264".to_string(),
+            name: "c2.qti.avc.decoder.low_latency".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 4096,
+            max_height: 2176,
+            encoder: false,
+        },
+    ]);
+
+    assert!(rc_pipeline::platform_supports_hevc());
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rc-android-hw-enc-caps-{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::env::set_var(ENV_CONFIG_DIR, &temp_dir);
+    warm_hardware_caps_cache(&temp_dir);
+
+    let disk_store = HardwareCapsStore::new_from_disk(
+        default_hardware_caps_cache_path(),
+        HardwareCapsCacheKey::current_default(),
+    );
+    let disk_entry = disk_store
+        .cached_snapshot()
+        .expect("disk hardware-caps-cache.json populated");
+    assert!(disk_entry
+        .encode_caps
+        .iter()
+        .any(|c| c.codec == Codec::Hevc && c.hardware));
+    assert!(!disk_entry.encode_caps.iter().any(|c| c.codec == Codec::Av1));
+
+    let mut encode_codecs: Vec<Codec> = Vec::new();
+    let mut decode_codecs: Vec<Codec> = Vec::new();
+    for _ in 0..40 {
+        encode_codecs = cached_or_platform_encode_caps(true)
+            .into_iter()
+            .map(|c| c.codec)
+            .collect();
+        decode_codecs = cached_or_platform_decode_caps(true)
+            .into_iter()
+            .map(|c| c.codec)
+            .collect();
+        if encode_codecs.contains(&Codec::Hevc)
+            && encode_codecs.contains(&Codec::H264)
+            && !encode_codecs.contains(&Codec::Av1)
+            && decode_codecs.contains(&Codec::Hevc)
+            && decode_codecs.contains(&Codec::H264)
+        {
+            break;
+        }
+        let _ = trigger_default_hardware_caps_probe();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(encode_codecs.contains(&Codec::Hevc));
+    assert!(encode_codecs.contains(&Codec::H264));
+    assert!(!encode_codecs.contains(&Codec::Av1));
     assert!(decode_codecs.contains(&Codec::Hevc));
     assert!(decode_codecs.contains(&Codec::H264));
 
     std::env::remove_var(ENV_CONFIG_DIR);
     set_prefer_hardware_decode(prev_pref);
+    set_codec_candidates(prev_cands);
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
