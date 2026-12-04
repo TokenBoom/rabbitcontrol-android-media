@@ -19,7 +19,9 @@ use rc_client_core::codec_selector::{
 };
 use rc_client_core::config_paths::{acquire_file_lock, ENV_CONFIG_DIR};
 use rc_client_core::host_bridge::HostHandle;
-use rc_client_core::lan_discovery::{discover_local_lan_ipv4s, LanDiscoveryHandle};
+use rc_client_core::lan_discovery::{
+    discover_local_lan_ipv4s, ExternalLanPeer, LanDiscoveryHandle,
+};
 use rc_client_core::proxy::{set_global_proxy_config, ProxyConfig};
 use rc_client_core::server_config::{ServerConfig, ServerConnectionState, ServerStatusSnapshot};
 use rc_client_core::session_bridge::{SessionHandle, SessionMtlsBundle};
@@ -307,6 +309,54 @@ impl AndroidRuntime {
             .device_id
             .clone()
             .or_else(|| self.auth.server_config().cached_device_id)
+    }
+
+    /// Injects or refreshes an externally discovered LAN peer (e.g. Android `NsdManager` Bonjour/mDNS).
+    pub fn upsert_external_lan_peer_json(&self, peer_json: &str) -> bool {
+        let Ok(peer) = serde_json::from_str::<ExternalLanPeer>(peer_json) else {
+            return false;
+        };
+        let guard = self.lan.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|lan| lan.upsert_external_peer(peer))
+    }
+
+    /// Removes an externally discovered LAN peer by `instance_id`.
+    pub fn remove_external_lan_peer(&self, instance_id: u64) {
+        let guard = self.lan.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lan) = guard.as_ref() {
+            lan.remove_external_peer(instance_id);
+        }
+    }
+
+    /// Returns the merged online LAN peer snapshot as JSON array.
+    pub fn lan_peers_json(&self) -> String {
+        let peers = self
+            .lan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|lan| lan.peers())
+            .unwrap_or_default();
+        serde_json::to_string(&peers).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Looks up all ranked LAN direct addresses (`["ip:port", ...]`) for a 9-digit device code.
+    pub fn lookup_lan_addrs_json(&self, device_id: &str) -> String {
+        let addrs: Vec<String> = self
+            .lan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|lan| {
+                lan.lookup_lan_addrs(device_id)
+                    .into_iter()
+                    .map(|a| a.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::to_string(&addrs).unwrap_or_else(|_| "[]".to_string())
     }
 
     /// Persists an externally obtained/restored session to `auth.json` and updates in-memory state

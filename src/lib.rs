@@ -763,71 +763,59 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_clearNetworkI
     platform_android::clear_network_interfaces_snapshot();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn android_gestures_roundtrip_through_core_wire_format() {
-        let events = [
-            (0, 65535, 0),
-            (1, 0, 1),
-            (0, 4, 5),
-            (1, 0, 0),
-            (1, 1, 1),
-            (1, 1, 0),
-            (2, -3, 0),
-            (2, 2, 1),
-        ]
-        .map(|(kind, a, b)| input(kind, a, b).unwrap());
-        let mut wire = Vec::new();
-        encode_events(&events, &mut wire);
-        assert_eq!(rc_input::decode_events(&wire).unwrap(), events);
-        assert!(input(0, -1, 0).is_none());
-        assert!(input(1, 5, 1).is_none());
-        assert!(input(1, 1, 2).is_none());
-    }
-
-    #[test]
-    fn core_info_json_exposes_real_core_build_info_and_abi_v2() {
-        let expected = core_build_info();
-        let info = core_info_json();
-        assert_eq!(CORE_ABI_VERSION, 2);
-        assert_eq!(info["abiVersion"].as_u64(), Some(2));
-        assert_eq!(info["coreVersion"].as_str(), Some(expected.core_version));
-        assert!(expected.core_version.split('.').count() >= 3);
-        assert!(!info["gitCommit"].as_str().unwrap_or_default().is_empty());
-        assert!(!info["buildTimestamp"]
-            .as_str()
-            .unwrap_or_default()
-            .is_empty());
-        assert!(info["sessionProtocolVersion"].as_u64().is_some());
-        assert!(info["punchVersion"].as_u64().is_some());
-        assert!(info["beaconVersion"].as_u64().is_some());
-    }
-
-    #[test]
-    fn resolve_ui_error_uses_android_platform_overrides() {
-        let mp = resolve_ui_error(
-            codes::PLATFORM_ANDROID_MEDIA_PROJECTION_DENIED,
-            ErrorPlatform::Android,
-            &[],
-            None,
-            Some("user cancelled".to_string()),
-        );
-        assert_eq!(mp.code, "platform.android.media_projection_denied");
-        assert!(!mp.title.is_empty());
-        assert!(!mp.suggestion.is_empty());
-        assert_eq!(mp.detail.as_deref(), Some("user cancelled"));
-
-        let acc = resolve_ui_error(
-            codes::PLATFORM_ANDROID_ACCESSIBILITY_DENIED,
-            ErrorPlatform::Android,
-            &[],
-            None,
-            None,
-        );
-        assert_eq!(acc.code, "platform.android.accessibility_denied");
-        assert!(!acc.message.is_empty());
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_upsertExternalLanPeer(
+    mut env: JNIEnv,
+    _: JObject,
+    peer_json: JString,
+) -> jboolean {
+    let Some(raw) = jstr_to_string(&mut env, &peer_json) else {
+        return jni::sys::JNI_FALSE;
+    };
+    let Some(rt) = runtime::global_runtime() else {
+        return jni::sys::JNI_FALSE;
+    };
+    if rt.upsert_external_lan_peer_json(&raw) {
+        jni::sys::JNI_TRUE
+    } else {
+        jni::sys::JNI_FALSE
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_removeExternalLanPeer(
+    _env: JNIEnv,
+    _: JObject,
+    instance_id: jlong,
+) {
+    if let Some(rt) = runtime::global_runtime() {
+        rt.remove_external_lan_peer(instance_id as u64);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_lanPeersJson(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jstring {
+    let payload = runtime::global_runtime()
+        .map(|rt| rt.lan_peers_json())
+        .unwrap_or_else(|| "[]".to_string());
+    string_to_jstr(&mut env, &payload)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_lookupLanAddrsJson(
+    mut env: JNIEnv,
+    _: JObject,
+    device_id: JString,
+) -> jstring {
+    let payload = jstr_to_string(&mut env, &device_id)
+        .and_then(|did| runtime::global_runtime().map(|rt| rt.lookup_lan_addrs_json(&did)))
+        .unwrap_or_else(|| "[]".to_string());
+    string_to_jstr(&mut env, &payload)
+}
+
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;

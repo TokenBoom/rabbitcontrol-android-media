@@ -18,6 +18,25 @@ use crate::host_android;
 use super::{AndroidRuntime, StartHostRequest};
 
 impl AndroidRuntime {
+    fn sync_host_lan_advertising(&self, target: Option<(u16, bool)>) {
+        let did = self.current_device_id();
+        let guard = self.lan.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lan) = guard.as_ref() {
+            if did.is_some() {
+                lan.set_local_device_id(did);
+            }
+            lan.set_advertising(target);
+        }
+    }
+
+    fn current_host_listen_port(&self) -> Option<u16> {
+        self.host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.listen_addr().port())
+    }
+
     fn build_owner_verifier(&self) -> Option<Arc<dyn OwnerTicketVerifier>> {
         let mut cfg = self.auth.server_config();
         let pubkey_hex = match cfg.server_auth_pubkey_hex.clone() {
@@ -128,9 +147,12 @@ impl AndroidRuntime {
         host_android::reset_host_queues();
         let handle = HostHandle::spawn(ui_cfg)
             .map_err(|msg| classify_host_error(&msg, ErrorPlatform::Android))?;
-        let listen_addr = handle.listen_addr().to_string();
+        let listen_socket = handle.listen_addr();
+        let listen_addr = listen_socket.to_string();
+        let listen_port = listen_socket.port();
         *self.host.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         self.last_host_running.store(true, Ordering::Release);
+        self.sync_host_lan_advertising(Some((listen_port, password.is_some())));
         self.ensure_signal_started();
         let sig_opt = self
             .signal
@@ -157,6 +179,7 @@ impl AndroidRuntime {
         self.host_allow_remote_assist
             .store(false, Ordering::Release);
         self.last_host_running.store(false, Ordering::Release);
+        self.sync_host_lan_advertising(None);
         if let Some(sig) = self
             .signal
             .lock()
@@ -198,6 +221,9 @@ impl AndroidRuntime {
                     host.set_password_mode(new_pw.clone(), enabled);
                     host.set_allow_remote_assist(enabled);
                 }
+                if let Some(port) = self.current_host_listen_port() {
+                    self.sync_host_lan_advertising(Some((port, new_pw.is_some())));
+                }
                 Ok(json!({
                     "ok": true,
                     "allowRemoteAssist": enabled,
@@ -238,6 +264,9 @@ impl AndroidRuntime {
                 if let Some(host) = self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     host.set_password_mode(Some(new_pw.clone()), true);
                 }
+                if let Some(port) = self.current_host_listen_port() {
+                    self.sync_host_lan_advertising(Some((port, true)));
+                }
                 Ok(json!({ "password": new_pw }))
             }
             "set_password_mode" => {
@@ -263,6 +292,9 @@ impl AndroidRuntime {
                         {
                             host.set_password_mode(Some(pw.clone()), false);
                         }
+                        if let Some(port) = self.current_host_listen_port() {
+                            self.sync_host_lan_advertising(Some((port, true)));
+                        }
                         Ok(json!({
                             "ok": true,
                             "mode": "fixed_password",
@@ -274,6 +306,9 @@ impl AndroidRuntime {
                             self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
                             host.set_password_mode(None, false);
+                        }
+                        if let Some(port) = self.current_host_listen_port() {
+                            self.sync_host_lan_advertising(Some((port, false)));
                         }
                         Ok(json!({
                             "ok": true,
@@ -287,6 +322,9 @@ impl AndroidRuntime {
                             self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
                             host.set_password_mode(Some(pw.clone()), true);
+                        }
+                        if let Some(port) = self.current_host_listen_port() {
+                            self.sync_host_lan_advertising(Some((port, true)));
                         }
                         Ok(json!({
                             "ok": true,
@@ -329,6 +367,7 @@ impl AndroidRuntime {
         if prev_running && !running {
             self.host_allow_remote_assist
                 .store(false, Ordering::Release);
+            self.sync_host_lan_advertising(None);
             if let Some(sig) = self
                 .signal
                 .lock()

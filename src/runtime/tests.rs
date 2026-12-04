@@ -551,7 +551,7 @@ fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested
         None,
         None,
         None,
-        None,
+        Vec::new(),
         None,
         None,
         None,
@@ -575,7 +575,7 @@ fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested
         None,
         None,
         None,
-        None,
+        Vec::new(),
         None,
         None,
         None,
@@ -585,4 +585,32 @@ fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested
     assert!(hw_cfg.prefer_hardware_decode);
 
     set_prefer_hardware_decode(prev);
+}
+
+#[test]
+fn external_lan_peer_injection_and_multi_addr_lookup_roundtrip() {
+    use rc_client_core::lan_discovery::{LanDiscoveryConfig, LanDiscoveryHandle};
+
+    let (rt, temp_dir) = build_isolated_test_runtime("lan-ext");
+    *rt.lan.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(LanDiscoveryHandle::spawn_with_config(
+            100,
+            "AndroidTest".to_string(),
+            LanDiscoveryConfig::passive_only(),
+        ));
+    assert!(rt.upsert_external_lan_peer_json(
+        r#"{"instance_id": 4242, "name": "Studio Mac", "addrs": ["192.168.1.30:9901", "10.0.0.30:9905"], "requires_password": true, "device_id": "604928235"}"#,
+    ));
+    let addrs: Vec<String> =
+        serde_json::from_str(&rt.lookup_lan_addrs_json("604 928 235")).unwrap();
+    assert_eq!(addrs, vec!["10.0.0.30:9905", "192.168.1.30:9901"]);
+
+    let peers: Vec<Value> = serde_json::from_str(&rt.lan_peers_json()).unwrap();
+    assert!(peers.iter().any(|p| p["instance_id"] == 4242));
+
+    rt.remove_external_lan_peer(4242);
+    let after: Vec<String> = serde_json::from_str(&rt.lookup_lan_addrs_json("604928235")).unwrap();
+    assert!(after.is_empty());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

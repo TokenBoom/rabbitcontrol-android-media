@@ -48,7 +48,7 @@ pub(super) fn build_ui_session_config(
     mtls_config: Option<SessionMtlsBundle>,
     owner_grant: Option<rc_client_core::cert_manager::OwnerGrantPayload>,
     owner_signer: Option<Arc<dyn OwnerTicketSigner>>,
-    lan_direct_addr: Option<SocketAddr>,
+    lan_direct_addrs: Vec<SocketAddr>,
     signal_client: Option<Arc<SignalClientHandle>>,
     target_device_id: Option<String>,
     self_device_id: Option<String>,
@@ -76,7 +76,8 @@ pub(super) fn build_ui_session_config(
     cfg.mtls_config = mtls_config;
     cfg.owner_grant = owner_grant;
     cfg.owner_signer = owner_signer;
-    cfg.lan_direct_addr = lan_direct_addr;
+    cfg.lan_direct_addr = lan_direct_addrs.first().copied();
+    cfg.lan_direct_addrs = lan_direct_addrs;
     cfg.signal_client = signal_client;
     cfg.target_device_id = target_device_id;
     cfg.self_device_id = self_device_id;
@@ -92,10 +93,10 @@ impl AndroidRuntime {
         let (connection_mode, force_relay) =
             resolve_connection_mode_and_relay(req.connection_mode.as_deref(), req.force_relay);
 
-        let (connect_addr, relay_grant, lan_direct_addr, target_device_id): (
+        let (connect_addr, relay_grant, lan_direct_addrs, target_device_id): (
             SocketAddr,
             Option<ConnectGrant>,
-            Option<SocketAddr>,
+            Vec<SocketAddr>,
             Option<String>,
         ) = if let Some(did) = parse_device_id_input(trimmed) {
             // Ensure signal is running and wait briefly if currently connecting.
@@ -136,19 +137,20 @@ impl AndroidRuntime {
                 return Ok(json!({ "cancelled": true }));
             }
 
-            let lan_addr = if !force_relay {
+            let lan_addrs = if !force_relay {
                 self.lan
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
-                    .and_then(|h| h.lookup_lan_addr(&did))
+                    .map(|h| h.lookup_lan_addrs(&did))
+                    .unwrap_or_default()
             } else {
-                None
+                Vec::new()
             };
             (
                 SocketAddr::from(([0, 0, 0, 0], 0)),
                 Some(grant),
-                lan_addr,
+                lan_addrs,
                 Some(did),
             )
         } else {
@@ -161,7 +163,7 @@ impl AndroidRuntime {
                     Some(detail),
                 )
             })?;
-            (addr, None, None, None)
+            (addr, None, Vec::new(), None)
         };
 
         let is_direct_ip = target_device_id.is_none();
@@ -224,7 +226,7 @@ impl AndroidRuntime {
 
         // Follow host current display mode and auto-HiDPI by default (width = 0, height = 0)
         // with core v0.2.12 defaults (60fps / 14 Mbps) unless explicitly overridden.
-        let is_lan_route = is_direct_ip || lan_direct_addr.is_some();
+        let is_lan_route = is_direct_ip || !lan_direct_addrs.is_empty();
         let (init_w, init_h, init_fps, init_bps) =
             resolve_initial_stream_params(req.width, req.height, req.fps, req.bitrate_bps);
 
@@ -247,7 +249,7 @@ impl AndroidRuntime {
             mtls_config,
             owner_grant,
             owner_signer,
-            lan_direct_addr,
+            lan_direct_addrs,
             signal_client,
             target_device_id.clone(),
             self.current_device_id(),
