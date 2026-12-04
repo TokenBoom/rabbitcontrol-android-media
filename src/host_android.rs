@@ -17,6 +17,104 @@ const MAX_FRAME_QUEUE: usize = 16;
 const MAX_CMD_QUEUE: usize = 32;
 const MAX_INPUT_QUEUE: usize = 256;
 const REQUEST_IDR_COOLDOWN: Duration = Duration::from_millis(350);
+const PIXEL_SCROLL_STEP_PX: i32 = 24;
+const WHEEL_ACCUM_RESET_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WheelAxis {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Debug, Default)]
+struct WheelPixelAccumulator {
+    accum_x: i32,
+    accum_y: i32,
+    last_axis: Option<WheelAxis>,
+    last_at: Option<Instant>,
+}
+
+impl WheelPixelAccumulator {
+    fn reset(&mut self) {
+        self.accum_x = 0;
+        self.accum_y = 0;
+        self.last_axis = None;
+        self.last_at = None;
+    }
+
+    fn step_axis(accum: &mut i32, delta_px: i16) -> i16 {
+        let delta = i32::from(delta_px);
+        if delta == 0 {
+            return 0;
+        }
+        if *accum != 0 && (*accum > 0) != (delta > 0) {
+            *accum = 0;
+        }
+        let total = accum.saturating_add(delta);
+        let lines = total / PIXEL_SCROLL_STEP_PX;
+        *accum = total % PIXEL_SCROLL_STEP_PX;
+        i16::try_from(lines).unwrap_or(if lines < 0 { i16::MIN } else { i16::MAX })
+    }
+
+    /// Accumulates `MouseWheelPixel` sub-line deltas into discrete lines while suppressing
+    /// cross-axis micro-jitter (at most 1 single-axis command per input event).
+    ///
+    /// Returns `(lines, horizontal)` where `lines` preserves the raw sign of the dominant pixel
+    /// delta (`dy` for vertical, `dx` for horizontal).
+    fn push_pixel(&mut self, dx: i16, dy: i16, now: Instant) -> Option<(i16, bool)> {
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+        if let Some(prev) = self.last_at {
+            if now.saturating_duration_since(prev) >= WHEEL_ACCUM_RESET_TIMEOUT {
+                self.reset();
+            }
+        }
+        self.last_at = Some(now);
+
+        let abs_x = i32::from(dx).abs();
+        let abs_y = i32::from(dy).abs();
+        let axis = if abs_y > abs_x {
+            WheelAxis::Vertical
+        } else if abs_x > abs_y {
+            WheelAxis::Horizontal
+        } else {
+            self.last_axis.unwrap_or(WheelAxis::Vertical)
+        };
+
+        if self.last_axis.is_none() {
+            self.last_axis = Some(axis);
+        }
+
+        match axis {
+            WheelAxis::Vertical => {
+                let lines = Self::step_axis(&mut self.accum_y, dy);
+                if lines != 0 {
+                    self.accum_x = 0;
+                    self.last_axis = Some(WheelAxis::Vertical);
+                    Some((lines, false))
+                } else {
+                    None
+                }
+            }
+            WheelAxis::Horizontal => {
+                let lines = Self::step_axis(&mut self.accum_x, dx);
+                if lines != 0 {
+                    self.accum_y = 0;
+                    self.last_axis = Some(WheelAxis::Horizontal);
+                    Some((lines, true))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+struct InputQueueState {
+    queue: VecDeque<HostInputCommand>,
+    wheel_accum: WheelPixelAccumulator,
+}
 
 struct FrameQueueState {
     packets: VecDeque<AndroidEncodedPacket>,
@@ -36,7 +134,7 @@ static CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
 static SCREEN_METRICS: OnceLock<Mutex<(u32, u32)>> = OnceLock::new();
 static FRAME_QUEUE: OnceLock<(Mutex<FrameQueueState>, Condvar)> = OnceLock::new();
 static ENCODER_CMDS: OnceLock<Mutex<EncoderCmdState>> = OnceLock::new();
-static INPUT_EVENTS: OnceLock<Mutex<VecDeque<HostInputCommand>>> = OnceLock::new();
+static INPUT_EVENTS: OnceLock<Mutex<InputQueueState>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct AndroidEncodedPacket {
@@ -72,6 +170,10 @@ pub enum HostInputCommand {
         button: u8,
         pressed: bool,
     },
+    /// Android touchscreen swipe scroll command consumed by `RabbitAccessibilityService.doMouseWheel`
+    /// (`ex = sx + step`, `ey = sy + step`):
+    /// - `horizontal == false`: `delta > 0` swipes down (scrolls viewport up), `delta < 0` swipes up (scrolls viewport down).
+    /// - `horizontal == true`: `delta > 0` swipes right (scrolls viewport left), `delta < 0` swipes left (scrolls viewport right).
     MouseWheel {
         delta: i16,
         horizontal: bool,
@@ -107,8 +209,13 @@ fn encoder_cmds() -> &'static Mutex<EncoderCmdState> {
     })
 }
 
-fn input_events() -> &'static Mutex<VecDeque<HostInputCommand>> {
-    INPUT_EVENTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_INPUT_QUEUE)))
+fn input_events() -> &'static Mutex<InputQueueState> {
+    INPUT_EVENTS.get_or_init(|| {
+        Mutex::new(InputQueueState {
+            queue: VecDeque::with_capacity(MAX_INPUT_QUEUE),
+            wheel_accum: WheelPixelAccumulator::default(),
+        })
+    })
 }
 
 pub fn host_clock_us() -> u64 {
@@ -142,10 +249,11 @@ pub fn reset_host_queues() {
         cmds.idr_deferred = false;
         cmds.idr_deferred_at = None;
     }
-    input_events()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    {
+        let mut input = input_events().lock().unwrap_or_else(|e| e.into_inner());
+        input.queue.clear();
+        input.wheel_accum.reset();
+    }
 }
 
 fn enqueue_cmd_bounded(queue: &mut VecDeque<HostEncoderCommand>, cmd: HostEncoderCommand) {
@@ -258,16 +366,59 @@ pub fn drain_host_input_events() -> Vec<HostInputCommand> {
     input_events()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .queue
         .drain(..)
         .collect()
 }
 
-pub fn push_lock_screen() {
-    let mut q = input_events().lock().unwrap_or_else(|e| e.into_inner());
-    while q.len() >= MAX_INPUT_QUEUE {
-        q.pop_front();
+fn enqueue_input_cmd(queue: &mut VecDeque<HostInputCommand>, cmd: HostInputCommand) {
+    match cmd {
+        HostInputCommand::MouseMove { x, y } => {
+            if let Some(HostInputCommand::MouseMove {
+                x: last_x,
+                y: last_y,
+            }) = queue.back_mut()
+            {
+                *last_x = x;
+                *last_y = y;
+                return;
+            }
+        }
+        HostInputCommand::MouseWheel { delta, horizontal } => {
+            if delta == 0 {
+                return;
+            }
+            if let Some(HostInputCommand::MouseWheel {
+                delta: last_delta,
+                horizontal: last_horiz,
+            }) = queue.back_mut()
+            {
+                if *last_horiz == horizontal {
+                    let merged = last_delta.saturating_add(delta);
+                    if merged == 0 {
+                        queue.pop_back();
+                    } else {
+                        *last_delta = merged;
+                    }
+                    return;
+                }
+            }
+        }
+        HostInputCommand::MouseButton { .. }
+        | HostInputCommand::Key { .. }
+        | HostInputCommand::LockScreen => {}
     }
-    q.push_back(HostInputCommand::LockScreen);
+
+    while queue.len() >= MAX_INPUT_QUEUE {
+        queue.pop_front();
+    }
+    queue.push_back(cmd);
+}
+
+pub fn push_lock_screen() {
+    let mut state = input_events().lock().unwrap_or_else(|e| e.into_inner());
+    state.wheel_accum.reset();
+    enqueue_input_cmd(&mut state.queue, HostInputCommand::LockScreen);
 }
 
 enum FramePushPostAction {
@@ -510,72 +661,84 @@ impl Encoder for AndroidPassthroughEncoder {
     }
 }
 
-fn pixel_delta_to_lines(px: i16) -> i16 {
-    let rounded = ((px as f32) / 24.0).round() as i16;
-    if rounded != 0 {
-        rounded
-    } else {
-        px.signum()
+pub struct AndroidInputInjector;
+
+pub(crate) fn inject_input_events_at(events: &[InputEvent], now: Instant) {
+    let mut state = input_events().lock().unwrap_or_else(|e| e.into_inner());
+    for ev in events {
+        match *ev {
+            InputEvent::MouseMove { x, y } => {
+                enqueue_input_cmd(&mut state.queue, HostInputCommand::MouseMove { x, y });
+            }
+            InputEvent::MouseButton { button, pressed } => {
+                state.wheel_accum.reset();
+                let code = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Right => 1,
+                    MouseButton::Middle => 2,
+                    MouseButton::X1 => 3,
+                    MouseButton::X2 => 4,
+                };
+                enqueue_input_cmd(
+                    &mut state.queue,
+                    HostInputCommand::MouseButton {
+                        button: code,
+                        pressed,
+                    },
+                );
+            }
+            InputEvent::MouseWheel { delta, horizontal } => {
+                if delta != 0 {
+                    state.wheel_accum.reset();
+                    // `rc-input` defines horizontal `delta > 0` as scrolling the viewport right,
+                    // which requires swiping left (`sx + step < sx`, i.e., `delta < 0`) on Android.
+                    let android_delta = if horizontal {
+                        delta.saturating_neg()
+                    } else {
+                        delta
+                    };
+                    enqueue_input_cmd(
+                        &mut state.queue,
+                        HostInputCommand::MouseWheel {
+                            delta: android_delta,
+                            horizontal,
+                        },
+                    );
+                }
+            }
+            InputEvent::MouseWheelPixel { dx, dy } => {
+                // `MouseWheelPixel` uses CGEvent pixel direction (`dy > 0` = scroll viewport up / swipe down,
+                // `dx > 0` = scroll viewport left / swipe right), which matches Android `sx + step` / `sy + step` directly.
+                if let Some((delta, horizontal)) = state.wheel_accum.push_pixel(dx, dy, now) {
+                    enqueue_input_cmd(
+                        &mut state.queue,
+                        HostInputCommand::MouseWheel { delta, horizontal },
+                    );
+                }
+            }
+            InputEvent::Key {
+                scancode,
+                pressed,
+                modifiers,
+            } => {
+                state.wheel_accum.reset();
+                enqueue_input_cmd(
+                    &mut state.queue,
+                    HostInputCommand::Key {
+                        scancode,
+                        pressed,
+                        modifiers,
+                    },
+                );
+            }
+            InputEvent::Sync => {}
+        }
     }
 }
 
-pub struct AndroidInputInjector;
-
 impl InputInjector for AndroidInputInjector {
     fn inject(&mut self, events: &[InputEvent]) -> Result<()> {
-        let mut q = input_events().lock().unwrap_or_else(|e| e.into_inner());
-        let mut push_cmd = |cmd: HostInputCommand| {
-            while q.len() >= MAX_INPUT_QUEUE {
-                q.pop_front();
-            }
-            q.push_back(cmd);
-        };
-        for ev in events {
-            match *ev {
-                InputEvent::MouseMove { x, y } => push_cmd(HostInputCommand::MouseMove { x, y }),
-                InputEvent::MouseButton { button, pressed } => {
-                    let code = match button {
-                        MouseButton::Left => 0,
-                        MouseButton::Right => 1,
-                        MouseButton::Middle => 2,
-                        MouseButton::X1 => 3,
-                        MouseButton::X2 => 4,
-                    };
-                    push_cmd(HostInputCommand::MouseButton {
-                        button: code,
-                        pressed,
-                    });
-                }
-                InputEvent::MouseWheel { delta, horizontal } => {
-                    push_cmd(HostInputCommand::MouseWheel { delta, horizontal });
-                }
-                InputEvent::MouseWheelPixel { dx, dy } => {
-                    if dy != 0 {
-                        push_cmd(HostInputCommand::MouseWheel {
-                            delta: pixel_delta_to_lines(dy),
-                            horizontal: false,
-                        });
-                    }
-                    if dx != 0 {
-                        // MouseWheelPixel `dx > 0` scrolls left, whereas MouseWheel horizontal `delta > 0` scrolls right.
-                        push_cmd(HostInputCommand::MouseWheel {
-                            delta: pixel_delta_to_lines(dx.saturating_neg()),
-                            horizontal: true,
-                        });
-                    }
-                }
-                InputEvent::Key {
-                    scancode,
-                    pressed,
-                    modifiers,
-                } => push_cmd(HostInputCommand::Key {
-                    scancode,
-                    pressed,
-                    modifiers,
-                }),
-                InputEvent::Sync => {}
-            }
-        }
+        inject_input_events_at(events, Instant::now());
         Ok(())
     }
 

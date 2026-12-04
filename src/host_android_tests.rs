@@ -255,44 +255,542 @@ fn host_input_injector_enqueues_events() {
 }
 
 #[test]
-fn host_input_injector_maps_mouse_wheel_pixel_events() {
+fn host_input_injector_coalesces_adjacent_mouse_move_without_reordering() {
     let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset_host_queues();
-    let mut inj = AndroidInputInjector;
-    inj.inject(&[
-        InputEvent::MouseWheelPixel { dx: 0, dy: -48 },
-        InputEvent::MouseWheelPixel { dx: 12, dy: 0 },
-        InputEvent::MouseWheelPixel { dx: -48, dy: 5 },
-    ])
-    .expect("inject ok");
+    let t0 = Instant::now();
+
+    inject_input_events_at(
+        &[
+            InputEvent::MouseMove { x: 10, y: 20 },
+            InputEvent::MouseMove { x: 30, y: 40 },
+            InputEvent::MouseMove { x: 100, y: 200 },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            InputEvent::MouseMove { x: 110, y: 210 },
+            InputEvent::MouseMove { x: 120, y: 220 },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+            InputEvent::MouseMove { x: 300, y: 400 },
+            InputEvent::MouseWheel {
+                delta: -1,
+                horizontal: false,
+            },
+            InputEvent::MouseMove { x: 500, y: 600 },
+            InputEvent::Key {
+                scancode: 0x1E,
+                pressed: true,
+                modifiers: 0,
+            },
+            InputEvent::MouseMove { x: 700, y: 800 },
+            InputEvent::MouseMove { x: 710, y: 810 },
+        ],
+        t0,
+    );
+
     let drained = drain_host_input_events();
-    assert_eq!(drained.len(), 4);
+    assert_eq!(drained.len(), 9);
     assert!(matches!(
         drained[0],
+        HostInputCommand::MouseMove { x: 100, y: 200 }
+    ));
+    assert!(matches!(
+        drained[1],
+        HostInputCommand::MouseButton {
+            button: 0,
+            pressed: true
+        }
+    ));
+    assert!(matches!(
+        drained[2],
+        HostInputCommand::MouseMove { x: 120, y: 220 }
+    ));
+    assert!(matches!(
+        drained[3],
+        HostInputCommand::MouseButton {
+            button: 0,
+            pressed: false
+        }
+    ));
+    assert!(matches!(
+        drained[4],
+        HostInputCommand::MouseMove { x: 300, y: 400 }
+    ));
+    assert!(matches!(
+        drained[5],
         HostInputCommand::MouseWheel {
-            delta: -2,
+            delta: -1,
             horizontal: false
         }
+    ));
+    assert!(matches!(
+        drained[6],
+        HostInputCommand::MouseMove { x: 500, y: 600 }
+    ));
+    assert!(matches!(
+        drained[7],
+        HostInputCommand::Key {
+            scancode: 0x1E,
+            pressed: true,
+            modifiers: 0
+        }
+    ));
+    assert!(matches!(
+        drained[8],
+        HostInputCommand::MouseMove { x: 710, y: 810 }
+    ));
+
+    // 队满 256 且队尾为 MouseMove 时，新 MouseMove 应原地覆盖且绝不误淘汰队首关键事件。
+    reset_host_queues();
+    inject_input_events_at(
+        &[InputEvent::Key {
+            scancode: 0x01,
+            pressed: true,
+            modifiers: 0,
+        }],
+        t0,
+    );
+    for i in 0..(MAX_INPUT_QUEUE - 2) {
+        inject_input_events_at(
+            &[InputEvent::Key {
+                scancode: (i as u16) + 2,
+                pressed: false,
+                modifiers: 0,
+            }],
+            t0,
+        );
+    }
+    inject_input_events_at(&[InputEvent::MouseMove { x: 1, y: 1 }], t0);
+    inject_input_events_at(&[InputEvent::MouseMove { x: 9, y: 9 }], t0);
+
+    let full = drain_host_input_events();
+    assert_eq!(full.len(), MAX_INPUT_QUEUE);
+    assert!(matches!(
+        full.first(),
+        Some(HostInputCommand::Key {
+            scancode: 0x01,
+            pressed: true,
+            modifiers: 0
+        })
+    ));
+    assert!(matches!(
+        full.last(),
+        Some(HostInputCommand::MouseMove { x: 9, y: 9 })
+    ));
+}
+
+#[test]
+fn host_input_injector_accumulates_sub_line_wheel_pixels_without_amplification() {
+    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_host_queues();
+    let t0 = Instant::now();
+
+    // 1px~23px 微增量不得被 signum() 放大；跨多次 drain 轮询持续累加，满 24px 才输出 1 行。
+    for step in 0..5 {
+        let now = t0 + Duration::from_millis(step * 16);
+        inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: 0, dy: -4 }], now);
+        assert!(
+            drain_host_input_events().is_empty(),
+            "累计 {}px (<24px) 不应提前产生整行滚轮",
+            (step + 1) * 4
+        );
+    }
+
+    // 中间混入 MouseMove / Sync / 零增量事件不得冲掉未满行余数。
+    inject_input_events_at(
+        &[
+            InputEvent::MouseMove { x: 500, y: 500 },
+            InputEvent::Sync,
+            InputEvent::MouseWheelPixel { dx: 0, dy: 0 },
+            InputEvent::MouseWheel {
+                delta: 0,
+                horizontal: false,
+            },
+            InputEvent::MouseWheelPixel { dx: 0, dy: -4 },
+        ],
+        t0 + Duration::from_millis(96),
+    );
+    let drained = drain_host_input_events();
+    assert_eq!(drained.len(), 2);
+    assert!(matches!(
+        drained[0],
+        HostInputCommand::MouseMove { x: 500, y: 500 }
     ));
     assert!(matches!(
         drained[1],
         HostInputCommand::MouseWheel {
             delta: -1,
+            horizontal: false
+        }
+    ));
+}
+
+#[test]
+fn host_input_injector_resets_wheel_accumulator_on_reversal_timeout_and_non_scroll() {
+    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_host_queues();
+    let t0 = Instant::now();
+
+    // 1. 反向立即清零旧余数，确保掉头跟手无滞后
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: 0, dy: 20 }], t0);
+    assert!(drain_host_input_events().is_empty());
+    inject_input_events_at(
+        &[InputEvent::MouseWheelPixel { dx: 0, dy: -24 }],
+        t0 + Duration::from_millis(16),
+    );
+    let rev = drain_host_input_events();
+    assert_eq!(rev.len(), 1);
+    assert!(matches!(
+        rev[0],
+        HostInputCommand::MouseWheel {
+            delta: -1,
+            horizontal: false
+        }
+    ));
+
+    // 2. 静置超时（>= 300ms）后旧余数清零，避免隔一段时间微动突然跳滚
+    let t_timeout = t0 + Duration::from_millis(100);
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: 0, dy: 20 }], t_timeout);
+    assert!(drain_host_input_events().is_empty());
+    inject_input_events_at(
+        &[InputEvent::MouseWheelPixel { dx: 0, dy: 6 }],
+        t_timeout + WHEEL_ACCUM_RESET_TIMEOUT,
+    );
+    assert!(drain_host_input_events().is_empty());
+
+    // 3. 离散非零 MouseWheel / 点击 / 按键 / 锁屏边界均清零旧余数
+    let t_discrete = t_timeout + Duration::from_secs(1);
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: 0, dy: 20 }], t_discrete);
+    inject_input_events_at(
+        &[InputEvent::MouseWheel {
+            delta: 1,
+            horizontal: false,
+        }],
+        t_discrete + Duration::from_millis(10),
+    );
+    inject_input_events_at(
+        &[InputEvent::MouseWheelPixel { dx: 0, dy: 6 }],
+        t_discrete + Duration::from_millis(20),
+    );
+    let after_discrete = drain_host_input_events();
+    assert!(matches!(
+        after_discrete.as_slice(),
+        [HostInputCommand::MouseWheel {
+            delta: 1,
+            horizontal: false
+        }]
+    ));
+
+    let t1 = t_discrete + Duration::from_secs(1);
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: 0, dy: 20 }], t1);
+    inject_input_events_at(
+        &[InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        }],
+        t1 + Duration::from_millis(10),
+    );
+    inject_input_events_at(
+        &[InputEvent::MouseWheelPixel { dx: 0, dy: 6 }],
+        t1 + Duration::from_millis(20),
+    );
+    let after_btn = drain_host_input_events();
+    assert_eq!(after_btn.len(), 1);
+    assert!(matches!(
+        after_btn[0],
+        HostInputCommand::MouseButton {
+            button: 0,
+            pressed: true
+        }
+    ));
+
+    let t2 = t1 + Duration::from_secs(1);
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: 0, dy: 20 }], t2);
+    inject_input_events_at(
+        &[InputEvent::Key {
+            scancode: 0x1E,
+            pressed: true,
+            modifiers: 0,
+        }],
+        t2 + Duration::from_millis(10),
+    );
+    inject_input_events_at(
+        &[InputEvent::MouseWheelPixel { dx: 0, dy: 6 }],
+        t2 + Duration::from_millis(20),
+    );
+    let after_key = drain_host_input_events();
+    assert_eq!(after_key.len(), 1);
+    assert!(matches!(
+        after_key[0],
+        HostInputCommand::Key {
+            scancode: 0x1E,
+            pressed: true,
+            modifiers: 0
+        }
+    ));
+
+    let t3 = t2 + Duration::from_secs(1);
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: 0, dy: 20 }], t3);
+    push_lock_screen();
+    inject_input_events_at(
+        &[InputEvent::MouseWheelPixel { dx: 0, dy: 6 }],
+        t3 + Duration::from_millis(10),
+    );
+    let after_lock = drain_host_input_events();
+    assert_eq!(after_lock.len(), 1);
+    assert!(matches!(after_lock[0], HostInputCommand::LockScreen));
+}
+
+#[test]
+fn host_input_injector_filters_cross_axis_wheel_jitter_and_handles_axis_switch() {
+    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_host_queues();
+    let t0 = Instant::now();
+
+    // 30 次纵向滚动伴随持续 +1px 横向手部漂移（总 dx=+30px，总 dy=-180px）：
+    // 副轴抖动被主轴过滤完全拦截，仅输出合并后的纵向 -7 行（余 -12px），零横向打断。
+    for i in 0..30 {
+        inject_input_events_at(
+            &[InputEvent::MouseWheelPixel { dx: 1, dy: -6 }],
+            t0 + Duration::from_millis(i * 8),
+        );
+    }
+    // 45° 等值惯性尾帧（dx=1, dy=-1）沿用当前纵向主轴，不泄漏横向事件。
+    inject_input_events_at(
+        &[InputEvent::MouseWheelPixel { dx: 1, dy: -1 }],
+        t0 + Duration::from_millis(250),
+    );
+    let drained = drain_host_input_events();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        drained[0],
+        HostInputCommand::MouseWheel {
+            delta: -7,
+            horizontal: false
+        }
+    ));
+
+    // 主动切向横向滚动（含轻微纵向抖动）应顺利输出横向指令并清空纵向旧余数。
+    let t1 = t0 + Duration::from_millis(280);
+    inject_input_events_at(
+        &[
+            InputEvent::MouseWheelPixel { dx: -16, dy: 1 },
+            InputEvent::MouseWheelPixel { dx: -16, dy: 1 },
+        ],
+        t1,
+    );
+    let horiz = drain_host_input_events();
+    assert_eq!(horiz.len(), 1);
+    assert!(matches!(
+        horiz[0],
+        HostInputCommand::MouseWheel {
+            delta: -1,
             horizontal: true
         }
     ));
+
+    // 单条双轴强弱悬殊事件（dx=-48, dy=5）仅按主轴输出 1 条横向命令，不再拆成纵+横两条互相取消。
+    reset_host_queues();
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: -48, dy: 5 }], t1);
+    let single = drain_host_input_events();
+    assert_eq!(single.len(), 1);
     assert!(matches!(
-        drained[2],
+        single[0],
         HostInputCommand::MouseWheel {
-            delta: 1,
+            delta: -2,
+            horizontal: true
+        }
+    ));
+}
+
+#[test]
+fn host_input_injector_aligns_horizontal_wheel_signs_for_pixel_and_discrete() {
+    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_host_queues();
+    let t0 = Instant::now();
+
+    // 0. 视口向上/向下滚（纵向双方一致，不取反）
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: 0, dy: 48 }], t0);
+    let px_up = drain_host_input_events();
+    inject_input_events_at(
+        &[InputEvent::MouseWheel {
+            delta: 2,
+            horizontal: false,
+        }],
+        t0,
+    );
+    let line_up = drain_host_input_events();
+    assert!(matches!(
+        px_up.as_slice(),
+        [HostInputCommand::MouseWheel {
+            delta: 2,
+            horizontal: false
+        }]
+    ));
+    assert!(matches!(
+        line_up.as_slice(),
+        [HostInputCommand::MouseWheel {
+            delta: 2,
+            horizontal: false
+        }]
+    ));
+
+    // 1. 视口向右滚（DOM deltaX > 0）：
+    //    - MouseWheelPixel: dx = -48 -> Android 手指左滑 (delta = -2, horizontal = true)
+    //    - 离散 MouseWheel: delta = +2, horizontal = true -> Android 手指左滑 (delta = -2, horizontal = true)
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: -48, dy: 0 }], t0);
+    let px_right = drain_host_input_events();
+    inject_input_events_at(
+        &[InputEvent::MouseWheel {
+            delta: 2,
+            horizontal: true,
+        }],
+        t0,
+    );
+    let line_right = drain_host_input_events();
+    assert!(matches!(
+        px_right.as_slice(),
+        [HostInputCommand::MouseWheel {
+            delta: -2,
+            horizontal: true
+        }]
+    ));
+    assert!(matches!(
+        line_right.as_slice(),
+        [HostInputCommand::MouseWheel {
+            delta: -2,
+            horizontal: true
+        }]
+    ));
+
+    // 2. 视口向左滚（DOM deltaX < 0）：
+    //    - MouseWheelPixel: dx = +48 -> Android 手指右滑 (delta = +2, horizontal = true)
+    //    - 离散 MouseWheel: delta = -2, horizontal = true -> Android 手指右滑 (delta = +2, horizontal = true)
+    inject_input_events_at(&[InputEvent::MouseWheelPixel { dx: 48, dy: 0 }], t0);
+    let px_left = drain_host_input_events();
+    inject_input_events_at(
+        &[InputEvent::MouseWheel {
+            delta: -2,
+            horizontal: true,
+        }],
+        t0,
+    );
+    let line_left = drain_host_input_events();
+    assert!(matches!(
+        px_left.as_slice(),
+        [HostInputCommand::MouseWheel {
+            delta: 2,
+            horizontal: true
+        }]
+    ));
+    assert!(matches!(
+        line_left.as_slice(),
+        [HostInputCommand::MouseWheel {
+            delta: 2,
+            horizontal: true
+        }]
+    ));
+
+    // 3. 极端值 i16::MIN / i16::MAX 绝不 panic（安全饱和）
+    inject_input_events_at(
+        &[
+            InputEvent::MouseWheelPixel {
+                dx: i16::MIN,
+                dy: i16::MIN,
+            },
+            InputEvent::MouseWheel {
+                delta: i16::MIN,
+                horizontal: true,
+            },
+        ],
+        t0,
+    );
+    let extreme = drain_host_input_events();
+    assert_eq!(extreme.len(), 2);
+    assert!(matches!(
+        extreme[0],
+        HostInputCommand::MouseWheel {
+            delta: -1365,
             horizontal: false
         }
     ));
     assert!(matches!(
-        drained[3],
+        extreme[1],
         HostInputCommand::MouseWheel {
-            delta: 2,
+            delta: i16::MAX,
             horizontal: true
         }
+    ));
+}
+
+#[test]
+fn host_input_injector_coalesces_adjacent_same_axis_wheel_and_cancels_zero_sum() {
+    let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_host_queues();
+    let t0 = Instant::now();
+
+    // 同轴相邻合并 + 跨轴保持独立 + 正反等量抵消自动弹出（不留 delta=0 死命令）
+    inject_input_events_at(
+        &[
+            InputEvent::MouseWheel {
+                delta: -2,
+                horizontal: false,
+            },
+            InputEvent::MouseWheel {
+                delta: -3,
+                horizontal: false,
+            },
+            InputEvent::MouseWheel {
+                delta: 1,
+                horizontal: true,
+            },
+            InputEvent::MouseWheel {
+                delta: -1,
+                horizontal: true,
+            },
+            InputEvent::MouseWheel {
+                delta: i16::MAX,
+                horizontal: false,
+            },
+        ],
+        t0,
+    );
+
+    // 横向 +1 与 -1 抵消弹出后，后续纵向 i16::MAX 会与前一条纵向 -5 合并为 i16::MAX - 5。
+    let drained = drain_host_input_events();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        drained[0],
+        HostInputCommand::MouseWheel {
+            delta,
+            horizontal: false
+        } if delta == i16::MAX - 5
+    ));
+
+    // 饱和加法防溢出
+    inject_input_events_at(
+        &[
+            InputEvent::MouseWheel {
+                delta: i16::MAX,
+                horizontal: false,
+            },
+            InputEvent::MouseWheel {
+                delta: 10,
+                horizontal: false,
+            },
+        ],
+        t0,
+    );
+    let sat = drain_host_input_events();
+    assert!(matches!(
+        sat.as_slice(),
+        [HostInputCommand::MouseWheel {
+            delta: i16::MAX,
+            horizontal: false
+        }]
     ));
 }
