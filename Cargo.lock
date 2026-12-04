@@ -714,7 +714,7 @@ dependencies = [
 [[package]]
 name = "rc-audio"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-types",
 ]
@@ -722,7 +722,7 @@ dependencies = [
 [[package]]
 name = "rc-capture"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-types",
 ]
@@ -730,7 +730,7 @@ dependencies = [
 [[package]]
 name = "rc-client-core"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "base64",
  "rand 0.8.8",
@@ -760,7 +760,7 @@ dependencies = [
 [[package]]
 name = "rc-decode"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-capture",
  "rc-types",
@@ -769,7 +769,7 @@ dependencies = [
 [[package]]
 name = "rc-diff"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-types",
 ]
@@ -777,7 +777,7 @@ dependencies = [
 [[package]]
 name = "rc-encode"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-capture",
  "rc-types",
@@ -787,7 +787,7 @@ dependencies = [
 [[package]]
 name = "rc-fec"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-types",
 ]
@@ -795,7 +795,7 @@ dependencies = [
 [[package]]
 name = "rc-input"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-net",
  "rc-types",
@@ -804,7 +804,7 @@ dependencies = [
 [[package]]
 name = "rc-net"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "bytes",
  "quinn",
@@ -822,7 +822,7 @@ dependencies = [
 [[package]]
 name = "rc-pipeline"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-capture",
  "rc-decode",
@@ -841,7 +841,7 @@ dependencies = [
 [[package]]
 name = "rc-proto"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-encode",
  "rc-types",
@@ -850,7 +850,7 @@ dependencies = [
 [[package]]
 name = "rc-render"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-capture",
  "rc-decode",
@@ -860,7 +860,7 @@ dependencies = [
 [[package]]
 name = "rc-sched"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-types",
  "thiserror 1.0.69",
@@ -869,7 +869,7 @@ dependencies = [
 [[package]]
 name = "rc-session"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rand 0.8.8",
  "rc-capture",
@@ -887,7 +887,7 @@ dependencies = [
 [[package]]
 name = "rc-tools"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "base64",
  "libc",
@@ -899,7 +899,7 @@ dependencies = [
 [[package]]
 name = "rc-trace"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "rc-types",
 ]
@@ -907,7 +907,7 @@ dependencies = [
 [[package]]
 name = "rc-types"
 version = "0.2.44"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=android-v0.2.44-device-metadata.1#0d4d6bc718cf31e246ccf7c0853bf1bc504d8d16"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.44#2b3b2f2d1ebf5c38736580258ebd6e694579747c"
 dependencies = [
  "thiserror 1.0.69",
 ]

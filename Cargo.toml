@@ -11,17 +11,17 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 base64 = "0.22"
 jni = "0.21.1"
-rc-audio = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-capture = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-client-core = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-decode = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-encode = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-input = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-pipeline = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-render = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-session = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-tools = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
-rc-types = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "android-v0.2.44-device-metadata.1" }
+rc-audio = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-capture = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-client-core = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-decode = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-encode = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-input = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-pipeline = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-render = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-session = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-tools = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
+rc-types = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.44" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
