@@ -431,6 +431,7 @@ fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_f
             low_latency: true,
             max_width: 4096,
             max_height: 2176,
+            encoder: false,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -439,6 +440,7 @@ fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_f
             low_latency: true,
             max_width: 4096,
             max_height: 2176,
+            encoder: false,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -447,6 +449,7 @@ fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_f
             low_latency: true,
             max_width: 4096,
             max_height: 2176,
+            encoder: false,
         },
     ]);
 

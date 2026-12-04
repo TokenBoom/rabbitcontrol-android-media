@@ -507,6 +507,7 @@ mod tests {
                 low_latency: true,
                 max_width: 4096,
                 max_height: 2176,
+                encoder: false,
             },
             CodecCandidate {
                 codec: "hevc".to_string(),
@@ -515,6 +516,7 @@ mod tests {
                 low_latency: true,
                 max_width: 4096,
                 max_height: 2176,
+                encoder: false,
             },
             CodecCandidate {
                 codec: "h264".to_string(),
@@ -523,6 +525,7 @@ mod tests {
                 low_latency: true,
                 max_width: 4096,
                 max_height: 2176,
+                encoder: false,
             },
         ]);
 

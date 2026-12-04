@@ -39,6 +39,8 @@ pub struct CodecCandidate {
     pub max_width: u32,
     #[serde(default = "default_max_height")]
     pub max_height: u32,
+    #[serde(default)]
+    pub encoder: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -86,7 +88,7 @@ pub fn select_decoder_candidates(
 ) -> Vec<CodecCandidate> {
     let mut matched: Vec<CodecCandidate> = all
         .iter()
-        .filter(|c| Codec::parse_lossy(&c.codec) == Some(codec_kind))
+        .filter(|c| !c.encoder && Codec::parse_lossy(&c.codec) == Some(codec_kind))
         .cloned()
         .collect();
     if prefer_hardware {
@@ -146,7 +148,7 @@ pub(crate) fn probed_decode_capabilities_for(
     for target_codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
         let best = candidates
             .iter()
-            .filter(|c| Codec::parse_lossy(&c.codec) == Some(target_codec))
+            .filter(|c| !c.encoder && Codec::parse_lossy(&c.codec) == Some(target_codec))
             .filter(|c| prefer_hw || !c.hardware)
             .max_by_key(|c| {
                 (
@@ -529,6 +531,7 @@ impl AndroidSurfaceDecoder {
                 low_latency: prefer_hw,
                 max_width: 3840,
                 max_height: 2160,
+                encoder: false,
             });
         }
 

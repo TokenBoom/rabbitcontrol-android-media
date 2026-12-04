@@ -9,6 +9,7 @@ fn sample_candidates() -> Vec<CodecCandidate> {
             low_latency: false,
             max_width: 4096,
             max_height: 4096,
+            encoder: false,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -17,6 +18,7 @@ fn sample_candidates() -> Vec<CodecCandidate> {
             low_latency: false,
             max_width: 4096,
             max_height: 2176,
+            encoder: false,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -25,6 +27,7 @@ fn sample_candidates() -> Vec<CodecCandidate> {
             low_latency: true,
             max_width: 4096,
             max_height: 2176,
+            encoder: false,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -33,6 +36,7 @@ fn sample_candidates() -> Vec<CodecCandidate> {
             low_latency: true,
             max_width: 4096,
             max_height: 2176,
+            encoder: false,
         },
     ]
 }
@@ -89,6 +93,7 @@ fn probed_decode_capabilities_respects_software_only_mode() {
             low_latency: true,
             max_width: 4096,
             max_height: 2176,
+            encoder: false,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -97,6 +102,7 @@ fn probed_decode_capabilities_respects_software_only_mode() {
             low_latency: true,
             max_width: 4096,
             max_height: 2176,
+            encoder: false,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -105,6 +111,7 @@ fn probed_decode_capabilities_respects_software_only_mode() {
             low_latency: true,
             max_width: 4096,
             max_height: 2176,
+            encoder: false,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -113,6 +120,7 @@ fn probed_decode_capabilities_respects_software_only_mode() {
             low_latency: false,
             max_width: 1920,
             max_height: 1080,
+            encoder: false,
         },
     ]);
 
@@ -131,6 +139,7 @@ fn probed_decode_capabilities_respects_software_only_mode() {
         low_latency: true,
         max_width: 4096,
         max_height: 2176,
+        encoder: false,
     }]);
     let sw_fallback_caps = probed_decode_capabilities();
     assert_eq!(sw_fallback_caps.len(), 1);
@@ -144,6 +153,50 @@ fn probed_decode_capabilities_respects_software_only_mode() {
 
     set_prefer_hardware_decode(prev_pref);
     set_codec_candidates(prev_cands);
+}
+
+#[test]
+fn decoder_selection_and_caps_ignore_encoder_candidates_and_default_legacy_json() {
+    let json = r#"[
+        {"codec":"hevc","name":"c2.qti.hevc.encoder","hardware":true,"low_latency":true,"max_width":8192,"max_height":4320,"encoder":true},
+        {"codec":"av1","name":"c2.qti.av1.encoder","hardware":true,"low_latency":true,"max_width":4096,"max_height":2160,"encoder":true},
+        {"codec":"hevc","name":"c2.qti.hevc.decoder","hardware":true,"low_latency":false,"max_width":4096,"max_height":2176,"encoder":false},
+        {"codec":"h264","name":"c2.qti.avc.decoder.legacy","hardware":true,"low_latency":true,"max_width":3840,"max_height":2160}
+    ]"#;
+    let parsed: Vec<CodecCandidate> = serde_json::from_str(json).expect("parse mixed candidates");
+    let hevc_decoders = select_decoder_candidates(Codec::Hevc, &parsed, true);
+    assert_eq!(hevc_decoders.len(), 1);
+    assert_eq!(hevc_decoders[0].name, "c2.qti.hevc.decoder");
+
+    let av1_decoders = select_decoder_candidates(Codec::Av1, &parsed, true);
+    assert!(
+        av1_decoders.is_empty(),
+        "encoder-only AV1 entry must never enter decoder selection"
+    );
+
+    let h264_decoders = select_decoder_candidates(Codec::H264, &parsed, true);
+    assert_eq!(h264_decoders.len(), 1);
+    assert_eq!(h264_decoders[0].name, "c2.qti.avc.decoder.legacy");
+
+    let caps = probed_decode_capabilities_for(&parsed, true);
+    assert!(
+        !caps.iter().any(|c| c.codec == Codec::Av1),
+        "encoder-only AV1 entry must not be advertised as hardware decode capability"
+    );
+    let hevc_cap = caps
+        .iter()
+        .find(|c| c.codec == Codec::Hevc)
+        .expect("HEVC decoder cap");
+    assert_eq!((hevc_cap.max_width, hevc_cap.max_height), (4096, 2176));
+}
+
+#[test]
+fn drainer_active_poll_budget_uses_cold_start_window_until_first_frame_renders() {
+    let cold = stream::drainer_active_poll_budget(false);
+    let steady = stream::drainer_active_poll_budget(true);
+    assert_eq!(cold, stream::DRAINER_COLD_START_POLLS);
+    assert_eq!(steady, stream::DRAINER_STEADY_POLLS);
+    assert!(cold > steady);
 }
 
 fn test_av1_seq_tu(width: u32, height: u32) -> Vec<u8> {

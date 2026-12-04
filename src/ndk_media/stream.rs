@@ -246,6 +246,21 @@ impl DecoderStreamState {
     }
 }
 
+/// Active output drain poll budget (~3ms per `AMediaCodec_dequeueOutputBuffer` wait):
+/// - Before the first frame renders on a newly configured decoder, allow up to ~1200ms so cold-start
+///   hardware decode + `INFO_OUTPUT_FORMAT_CHANGED` on 2K/4K streams never strands frame #1 on static screens;
+/// - Once frame #1 has rendered, return to the low-power ~60ms steady-state drain window.
+pub(super) const DRAINER_COLD_START_POLLS: u32 = 400;
+pub(super) const DRAINER_STEADY_POLLS: u32 = 20;
+
+pub(super) const fn drainer_active_poll_budget(first_rendered: bool) -> u32 {
+    if first_rendered {
+        DRAINER_STEADY_POLLS
+    } else {
+        DRAINER_COLD_START_POLLS
+    }
+}
+
 /// Dedicated background output drainer for `AMediaCodec`.
 /// Immediately releases the newest decoded frame onto `ANativeWindow` as soon as hardware
 /// decoding completes, preventing 1-frame pipeline lag and stranded final frames on static screens,
@@ -275,6 +290,7 @@ impl CodecOutputDrainer {
                 let codec_ptr = codec_addr as *mut sys::AMediaCodec;
                 let mut seen_seq = 0u64;
                 let mut idle_polls_left = 0u32;
+                let mut first_rendered = false;
                 let mut info = sys::AMediaCodecBufferInfo::default();
 
                 while !stop_bg.load(Ordering::Acquire) {
@@ -290,7 +306,7 @@ impl CodecOutputDrainer {
                             break;
                         }
                         seen_seq = *guard;
-                        idle_polls_left = 20; // ~60ms active drain window after last queued input
+                        idle_polls_left = drainer_active_poll_budget(first_rendered);
                     }
 
                     let idx = unsafe {
@@ -358,15 +374,17 @@ impl CodecOutputDrainer {
                                     codec_ptr, render_idx, true,
                                 );
                             }
+                            first_rendered = true;
                             DIAG_RENDERED.fetch_add(1, Ordering::Release);
                         }
 
                         let cur_seq = *wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let budget = drainer_active_poll_budget(first_rendered);
                         if cur_seq != seen_seq {
                             seen_seq = cur_seq;
-                            idle_polls_left = 20;
+                            idle_polls_left = budget;
                         } else {
-                            idle_polls_left = idle_polls_left.max(6);
+                            idle_polls_left = idle_polls_left.min(budget).max(6);
                         }
                     } else if idx == sys::AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
                         if let Some((w, h)) = unsafe { read_output_format_dimensions(codec_ptr) } {
@@ -379,7 +397,7 @@ impl CodecOutputDrainer {
                         let cur_seq = *wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
                         if cur_seq != seen_seq {
                             seen_seq = cur_seq;
-                            idle_polls_left = 20;
+                            idle_polls_left = drainer_active_poll_budget(first_rendered);
                         } else {
                             idle_polls_left = idle_polls_left.saturating_sub(1);
                         }
