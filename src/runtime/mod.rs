@@ -46,6 +46,8 @@ pub struct OpenSessionRequest {
     pub watch_only: bool,
     #[serde(default)]
     pub force_relay: bool,
+    #[serde(default)]
+    pub takeover: bool,
     #[serde(default = "default_true")]
     pub encrypt_connection: bool,
     #[serde(default = "default_true")]

@@ -130,7 +130,7 @@ impl AndroidRuntime {
             }
 
             let grant = sig
-                .request_connect(&did, Duration::from_secs(12))
+                .request_connect_with_takeover(&did, Duration::from_secs(12), req.takeover)
                 .map_err(|detail| classify_signal_error(&detail, ErrorPlatform::Android))?;
             if self.session_epoch.load(Ordering::Acquire) != my_epoch {
                 return Ok(json!({ "cancelled": true }));
