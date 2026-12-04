@@ -100,6 +100,14 @@ pub(super) enum SignalUiEvent {
     Kicked { reason: String },
 }
 
+#[derive(Default)]
+pub(super) struct HostSlot {
+    pub(super) handle: Option<HostHandle>,
+    pub(super) epoch: u64,
+    pub(super) requires_password: bool,
+    pub(super) advertised_port: Option<u16>,
+}
+
 pub struct AndroidRuntime {
     pub(super) device_name: Mutex<String>,
     pub(super) device_key: String,
@@ -111,11 +119,12 @@ pub struct AndroidRuntime {
     pub(super) signal_snapshot: Arc<Mutex<ServerStatusSnapshot>>,
     pub(super) signal_dirty: Arc<AtomicBool>,
     pub(super) last_reported_refresh: Mutex<String>,
-    pub(super) lan: Mutex<Option<LanDiscoveryHandle>>,
+    pub(super) last_lan_device_id: Mutex<Option<String>>,
+    pub(super) lan: RwLock<Option<LanDiscoveryHandle>>,
     pub(super) session: RwLock<Option<SessionHandle>>,
     pub(super) last_session_running: AtomicBool,
     pub(super) session_epoch: AtomicU64,
-    pub(super) host: Mutex<Option<HostHandle>>,
+    pub(super) host: Mutex<HostSlot>,
     pub(super) last_host_running: AtomicBool,
     pub(super) host_allow_remote_assist: AtomicBool,
     pub(super) host_allow_assist_file_transfer: AtomicBool,
@@ -228,11 +237,12 @@ pub fn init_runtime(
         signal_snapshot: Arc::new(Mutex::new(ServerConfig::default().disabled_snapshot())),
         signal_dirty: Arc::new(AtomicBool::new(true)),
         last_reported_refresh: Mutex::new(String::new()),
-        lan: Mutex::new(Some(lan)),
+        last_lan_device_id: Mutex::new(None),
+        lan: RwLock::new(Some(lan)),
         session: RwLock::new(None),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
-        host: Mutex::new(None),
+        host: Mutex::new(HostSlot::default()),
         last_host_running: AtomicBool::new(false),
         host_allow_remote_assist: AtomicBool::new(false),
         host_allow_assist_file_transfer: AtomicBool::new(true),
@@ -311,12 +321,99 @@ impl AndroidRuntime {
             .or_else(|| self.auth.server_config().cached_device_id)
     }
 
+    /// Synchronizes local 9-digit device ID into LAN discovery only when the value actually changes.
+    pub(super) fn sync_lan_device_id(&self, device_id: Option<String>) {
+        let normalized = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut last = self
+            .last_lan_device_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *last == normalized {
+            return;
+        }
+        *last = normalized.clone();
+        // Hold `last_lan_device_id` across pure in-memory `lan.read()` (`last_lan_device_id -> lan.read()`,
+        // disjoint from `host -> lan.read()`, zero deadlock risk) to eliminate concurrent login/logout reorder.
+        if let Some(lan) = self.lan.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            lan.set_local_device_id(normalized);
+        }
+    }
+
     /// Injects or refreshes an externally discovered LAN peer (e.g. Android `NsdManager` Bonjour/mDNS).
+    ///
+    /// Tolerates `snake_case` & `camelCase` field names, `"addrs": null`, and `instance_id` encoded as
+    /// unsigned `u64`, signed JVM `Long` (`i64`, bit-preserving `as u64`), or 16-hex/decimal string.
     pub fn upsert_external_lan_peer_json(&self, peer_json: &str) -> bool {
-        let Ok(peer) = serde_json::from_str::<ExternalLanPeer>(peer_json) else {
+        let Ok(raw) = serde_json::from_str::<Value>(peer_json) else {
             return false;
         };
-        let guard = self.lan.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(obj) = raw.as_object() else {
+            return false;
+        };
+        let id_val = obj.get("instance_id").or_else(|| obj.get("instanceId"));
+        let Some(instance_id) = id_val.and_then(|v| {
+            if let Some(u) = v.as_u64() {
+                Some(u)
+            } else if let Some(i) = v.as_i64() {
+                Some(i as u64)
+            } else if let Some(s) = v.as_str() {
+                let raw_s = s.trim();
+                if let Some(hex) = raw_s
+                    .strip_prefix("0x")
+                    .or_else(|| raw_s.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16).ok()
+                } else if raw_s.len() == 16 && raw_s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    u64::from_str_radix(raw_s, 16).ok()
+                } else {
+                    raw_s
+                        .parse::<u64>()
+                        .ok()
+                        .or_else(|| raw_s.parse::<i64>().ok().map(|i| i as u64))
+                }
+            } else {
+                None
+            }
+        }) else {
+            return false;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let addr = obj.get("addr").and_then(Value::as_str).map(str::to_string);
+        let addrs: Vec<String> = obj
+            .get("addrs")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let requires_password = obj
+            .get("requires_password")
+            .or_else(|| obj.get("requiresPassword"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let device_id = obj
+            .get("device_id")
+            .or_else(|| obj.get("deviceId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let peer = ExternalLanPeer {
+            instance_id,
+            name,
+            addr,
+            addrs,
+            requires_password,
+            device_id,
+        };
+        let guard = self.lan.read().unwrap_or_else(|e| e.into_inner());
         guard
             .as_ref()
             .is_some_and(|lan| lan.upsert_external_peer(peer))
@@ -324,7 +421,7 @@ impl AndroidRuntime {
 
     /// Removes an externally discovered LAN peer by `instance_id`.
     pub fn remove_external_lan_peer(&self, instance_id: u64) {
-        let guard = self.lan.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lan.read().unwrap_or_else(|e| e.into_inner());
         if let Some(lan) = guard.as_ref() {
             lan.remove_external_peer(instance_id);
         }
@@ -332,30 +429,27 @@ impl AndroidRuntime {
 
     /// Returns the merged online LAN peer snapshot as JSON array.
     pub fn lan_peers_json(&self) -> String {
-        let peers = self
-            .lan
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|lan| lan.peers())
-            .unwrap_or_default();
+        let peers = {
+            let guard = self.lan.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|lan| lan.peers()).unwrap_or_default()
+        };
         serde_json::to_string(&peers).unwrap_or_else(|_| "[]".to_string())
     }
 
     /// Looks up all ranked LAN direct addresses (`["ip:port", ...]`) for a 9-digit device code.
     pub fn lookup_lan_addrs_json(&self, device_id: &str) -> String {
-        let addrs: Vec<String> = self
-            .lan
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|lan| {
-                lan.lookup_lan_addrs(device_id)
-                    .into_iter()
-                    .map(|a| a.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let addrs: Vec<String> = {
+            let guard = self.lan.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .map(|lan| {
+                    lan.lookup_lan_addrs(device_id)
+                        .into_iter()
+                        .map(|a| a.to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         serde_json::to_string(&addrs).unwrap_or_else(|_| "[]".to_string())
     }
 
@@ -387,7 +481,13 @@ impl AndroidRuntime {
     /// Synchronizes the active signal handle into any running `HostHandle`.
     /// Callers MUST NOT hold `self.signal` when calling this to preserve lock ordering.
     pub(super) fn sync_host_signal_client(&self, signal: Option<Arc<SignalClientHandle>>) {
-        if let Some(host) = self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(host) = self
+            .host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle
+            .as_ref()
+        {
             host.set_signal_client(signal);
         }
     }
@@ -510,6 +610,7 @@ impl AndroidRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = ServerConfig::default().disabled_snapshot();
         self.signal_dirty.store(true, Ordering::Release);
+        self.sync_lan_device_id(None);
         self.sync_host_signal_client(None);
     }
 
@@ -527,7 +628,7 @@ impl AndroidRuntime {
             return;
         }
         let host_guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(host) = host_guard.as_ref() {
+        if let Some(host) = host_guard.handle.as_ref() {
             for inc in incoming_list {
                 host.offer_relay_incoming(inc);
             }
@@ -598,10 +699,8 @@ impl AndroidRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(ref did) = snapshot.device_id {
-            if let Some(lan) = self.lan.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                lan.set_local_device_id(Some(did.clone()));
-            }
+        if snapshot.device_id.is_some() {
+            self.sync_lan_device_id(snapshot.device_id.clone());
         }
         let session_tokens = cur_session.map(|s| {
             json!({

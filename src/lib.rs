@@ -60,7 +60,15 @@ fn jstr_to_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
     if s.is_null() {
         return None;
     }
-    env.get_string(s).ok().map(Into::into)
+    match env.get_string(s) {
+        Ok(js) => Some(js.into()),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            None
+        }
+    }
 }
 
 fn string_to_jstr(env: &mut JNIEnv, s: &str) -> jstring {

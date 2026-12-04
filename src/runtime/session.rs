@@ -139,7 +139,7 @@ impl AndroidRuntime {
 
             let lan_addrs = if !force_relay {
                 self.lan
-                    .lock()
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|h| h.lookup_lan_addrs(&did))
@@ -264,8 +264,13 @@ impl AndroidRuntime {
 
         reset_media_diagnostics();
         let handle = SessionHandle::spawn_with_surface(ui_cfg, None);
-        *self.session.write().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        let superseded = self
+            .session
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(handle);
         self.last_session_running.store(true, Ordering::Release);
+        drop(superseded);
 
         Ok(json!({
             "started": true,
@@ -298,7 +303,7 @@ impl AndroidRuntime {
     }
 
     pub fn on_network_changed(&self) {
-        if let Some(lan) = self.lan.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(lan) = self.lan.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             lan.clear_and_refresh();
         }
         let sig_opt = {

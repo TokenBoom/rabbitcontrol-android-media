@@ -15,26 +15,21 @@ use serde_json::{json, Value};
 
 use crate::host_android;
 
-use super::{AndroidRuntime, StartHostRequest};
+use super::{AndroidRuntime, HostSlot, StartHostRequest};
 
 impl AndroidRuntime {
-    fn sync_host_lan_advertising(&self, target: Option<(u16, bool)>) {
-        let did = self.current_device_id();
-        let guard = self.lan.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lan) = guard.as_ref() {
-            if did.is_some() {
-                lan.set_local_device_id(did);
-            }
+    /// Synchronizes LAN/mDNS advertising from the authoritative `HostSlot` while holding `self.host`.
+    /// Lock ordering: `self.host` -> `self.lan.read()` (pure in-memory leaf lock; never calls back).
+    fn sync_host_lan_locked(&self, slot: &mut HostSlot) {
+        let target = slot
+            .handle
+            .as_ref()
+            .filter(|h| h.is_running())
+            .map(|h| (h.listen_addr().port(), slot.requires_password));
+        slot.advertised_port = target.map(|(port, _)| port);
+        if let Some(lan) = self.lan.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             lan.set_advertising(target);
         }
-    }
-
-    fn current_host_listen_port(&self) -> Option<u16> {
-        self.host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|h| h.listen_addr().port())
     }
 
     fn build_owner_verifier(&self) -> Option<Arc<dyn OwnerTicketVerifier>> {
@@ -149,10 +144,22 @@ impl AndroidRuntime {
             .map_err(|msg| classify_host_error(&msg, ErrorPlatform::Android))?;
         let listen_socket = handle.listen_addr();
         let listen_addr = listen_socket.to_string();
-        let listen_port = listen_socket.port();
-        *self.host.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        self.last_host_running.store(true, Ordering::Release);
-        self.sync_host_lan_advertising(Some((listen_port, password.is_some())));
+        self.sync_lan_device_id(self.current_device_id());
+        // Atomically install the new host handle & synchronize LAN advertising under `self.host`,
+        // then stop/drop any superseded handle outside ALL locks to prevent 3s lock stalls.
+        let superseded = {
+            let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = slot.handle.replace(handle);
+            slot.epoch = slot.epoch.wrapping_add(1);
+            slot.requires_password = password.is_some();
+            self.last_host_running.store(true, Ordering::Release);
+            self.sync_host_lan_locked(&mut slot);
+            prev
+        };
+        if let Some(mut old_handle) = superseded {
+            old_handle.set_signal_client(None);
+            old_handle.stop();
+        }
         self.ensure_signal_started();
         let sig_opt = self
             .signal
@@ -178,8 +185,18 @@ impl AndroidRuntime {
     pub fn stop_host(&self) {
         self.host_allow_remote_assist
             .store(false, Ordering::Release);
-        self.last_host_running.store(false, Ordering::Release);
-        self.sync_host_lan_advertising(None);
+        // Remove handle & stop LAN/mDNS advertising atomically under `self.host` so concurrent
+        // `host_command` cannot resurrect a zombie broadcast; stop/join handle outside lock.
+        let old = {
+            let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = slot.handle.take();
+            slot.epoch = slot.epoch.wrapping_add(1);
+            slot.requires_password = false;
+            slot.advertised_port = None;
+            self.last_host_running.store(false, Ordering::Release);
+            self.sync_host_lan_locked(&mut slot);
+            prev
+        };
         if let Some(sig) = self
             .signal
             .lock()
@@ -189,7 +206,6 @@ impl AndroidRuntime {
             let _ = sig.set_allow_remote_control(false);
             let _ = sig.set_allow_remote_assist(false);
         }
-        let old = self.host.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut handle) = old {
             handle.set_signal_client(None);
             handle.stop();
@@ -217,12 +233,14 @@ impl AndroidRuntime {
                 } else {
                     None
                 };
-                if let Some(host) = self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    host.set_password_mode(new_pw.clone(), enabled);
-                    host.set_allow_remote_assist(enabled);
-                }
-                if let Some(port) = self.current_host_listen_port() {
-                    self.sync_host_lan_advertising(Some((port, new_pw.is_some())));
+                {
+                    let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(host) = slot.handle.as_ref() {
+                        host.set_password_mode(new_pw.clone(), enabled);
+                        host.set_allow_remote_assist(enabled);
+                        slot.requires_password = new_pw.is_some();
+                        self.sync_host_lan_locked(&mut slot);
+                    }
                 }
                 Ok(json!({
                     "ok": true,
@@ -234,7 +252,13 @@ impl AndroidRuntime {
                 let allowed = cmd["allowed"].as_bool().unwrap_or(true);
                 self.host_allow_assist_file_transfer
                     .store(allowed, Ordering::Release);
-                if let Some(host) = self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if let Some(host) = self
+                    .host
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .handle
+                    .as_ref()
+                {
                     host.set_allow_assist_file_transfer(allowed);
                 }
                 Ok(json!({
@@ -249,23 +273,32 @@ impl AndroidRuntime {
                     .host
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .handle
                     .as_ref()
                     .is_some_and(|h| h.respond_approval(generation, accepted));
                 Ok(json!({ "ok": applied }))
             }
             "disconnect_client" => {
-                if let Some(host) = self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if let Some(host) = self
+                    .host
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .handle
+                    .as_ref()
+                {
                     host.disconnect_client();
                 }
                 Ok(json!({ "ok": true }))
             }
             "rotate_password" => {
                 let new_pw = generate_temp_code();
-                if let Some(host) = self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    host.set_password_mode(Some(new_pw.clone()), true);
-                }
-                if let Some(port) = self.current_host_listen_port() {
-                    self.sync_host_lan_advertising(Some((port, true)));
+                {
+                    let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(host) = slot.handle.as_ref() {
+                        host.set_password_mode(Some(new_pw.clone()), true);
+                        slot.requires_password = true;
+                        self.sync_host_lan_locked(&mut slot);
+                    }
                 }
                 Ok(json!({ "password": new_pw }))
             }
@@ -287,13 +320,13 @@ impl AndroidRuntime {
                                 Some("固定密码不能为空".to_string()),
                             )
                         })?;
-                        if let Some(host) =
-                            self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
-                            host.set_password_mode(Some(pw.clone()), false);
-                        }
-                        if let Some(port) = self.current_host_listen_port() {
-                            self.sync_host_lan_advertising(Some((port, true)));
+                            let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(host) = slot.handle.as_ref() {
+                                host.set_password_mode(Some(pw.clone()), false);
+                                slot.requires_password = true;
+                                self.sync_host_lan_locked(&mut slot);
+                            }
                         }
                         Ok(json!({
                             "ok": true,
@@ -302,13 +335,13 @@ impl AndroidRuntime {
                         }))
                     }
                     "approval_only" => {
-                        if let Some(host) =
-                            self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
-                            host.set_password_mode(None, false);
-                        }
-                        if let Some(port) = self.current_host_listen_port() {
-                            self.sync_host_lan_advertising(Some((port, false)));
+                            let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(host) = slot.handle.as_ref() {
+                                host.set_password_mode(None, false);
+                                slot.requires_password = false;
+                                self.sync_host_lan_locked(&mut slot);
+                            }
                         }
                         Ok(json!({
                             "ok": true,
@@ -318,13 +351,13 @@ impl AndroidRuntime {
                     }
                     _ => {
                         let pw = custom.unwrap_or_else(generate_temp_code);
-                        if let Some(host) =
-                            self.host.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
-                            host.set_password_mode(Some(pw.clone()), true);
-                        }
-                        if let Some(port) = self.current_host_listen_port() {
-                            self.sync_host_lan_advertising(Some((port, true)));
+                            let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(host) = slot.handle.as_ref() {
+                                host.set_password_mode(Some(pw.clone()), true);
+                                slot.requires_password = true;
+                                self.sync_host_lan_locked(&mut slot);
+                            }
                         }
                         Ok(json!({
                             "ok": true,
@@ -348,34 +381,64 @@ impl AndroidRuntime {
         self.pump_incoming_relay();
         let mut updates = Vec::new();
         let running;
+        let prev_running;
+        let stopped_epoch;
+        let dead_handle;
         {
-            let g = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = g.as_ref() {
-                running = handle.is_running();
+            let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = slot.handle.as_ref() {
                 while let Some(u) = handle.try_recv_update() {
                     if let Ok(v) = serde_json::to_value(&u) {
                         updates.push(v);
                     }
                 }
+                let alive = handle.is_running();
+                if alive {
+                    running = true;
+                    let live_port = handle.listen_addr().port();
+                    if slot.advertised_port != Some(live_port) {
+                        self.sync_host_lan_locked(&mut slot);
+                    }
+                    dead_handle = None;
+                    prev_running = self.last_host_running.swap(true, Ordering::AcqRel);
+                    stopped_epoch = None;
+                } else {
+                    running = false;
+                    dead_handle = slot.handle.take();
+                    slot.epoch = slot.epoch.wrapping_add(1);
+                    slot.requires_password = false;
+                    slot.advertised_port = None;
+                    self.sync_host_lan_locked(&mut slot);
+                    prev_running = self.last_host_running.swap(false, Ordering::AcqRel);
+                    stopped_epoch = Some(slot.epoch);
+                }
             } else {
                 running = false;
+                dead_handle = None;
+                prev_running = self.last_host_running.swap(false, Ordering::AcqRel);
+                stopped_epoch = None;
             }
         }
+        // Drop any dead handle outside `self.host` lock.
+        drop(dead_handle);
+
         let encoder_cmds = host_android::drain_host_encoder_commands();
         let input_events = host_android::drain_host_input_events();
-        let prev_running = self.last_host_running.swap(running, Ordering::AcqRel);
-        if prev_running && !running {
-            self.host_allow_remote_assist
-                .store(false, Ordering::Release);
-            self.sync_host_lan_advertising(None);
-            if let Some(sig) = self
-                .signal
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                let _ = sig.set_allow_remote_control(false);
-                let _ = sig.set_allow_remote_assist(false);
+        if let Some(ep) = stopped_epoch {
+            // Only clear remote-control flags on signal if no newer host started after `ep`.
+            let still_stopped = self.host.lock().unwrap_or_else(|e| e.into_inner()).epoch == ep;
+            if still_stopped {
+                self.host_allow_remote_assist
+                    .store(false, Ordering::Release);
+                if let Some(sig) = self
+                    .signal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    let _ = sig.set_allow_remote_control(false);
+                    let _ = sig.set_allow_remote_assist(false);
+                }
             }
         }
         if prev_running == running

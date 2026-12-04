@@ -81,11 +81,12 @@ fn apply_and_persist_session_writes_auth_json_and_updates_memory() {
         signal_snapshot: Arc::new(Mutex::new(ServerConfig::default().disabled_snapshot())),
         signal_dirty: Arc::new(AtomicBool::new(true)),
         last_reported_refresh: Mutex::new(String::new()),
-        lan: Mutex::new(None),
+        last_lan_device_id: Mutex::new(None),
+        lan: RwLock::new(None),
         session: RwLock::new(None),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
-        host: Mutex::new(None),
+        host: Mutex::new(HostSlot::default()),
         last_host_running: AtomicBool::new(false),
         host_allow_remote_assist: AtomicBool::new(false),
         host_allow_assist_file_transfer: AtomicBool::new(true),
@@ -165,11 +166,12 @@ fn upnp_status_payload_reflects_disabled_and_unconnected_states() {
         signal_snapshot: Arc::new(Mutex::new(ServerConfig::default().disabled_snapshot())),
         signal_dirty: Arc::new(AtomicBool::new(true)),
         last_reported_refresh: Mutex::new(String::new()),
-        lan: Mutex::new(None),
+        last_lan_device_id: Mutex::new(None),
+        lan: RwLock::new(None),
         session: RwLock::new(None),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
-        host: Mutex::new(None),
+        host: Mutex::new(HostSlot::default()),
         last_host_running: AtomicBool::new(false),
         host_allow_remote_assist: AtomicBool::new(false),
         host_allow_assist_file_transfer: AtomicBool::new(true),
@@ -246,11 +248,12 @@ fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
         signal_snapshot: Arc::new(Mutex::new(ServerConfig::default().disabled_snapshot())),
         signal_dirty: Arc::new(AtomicBool::new(true)),
         last_reported_refresh: Mutex::new(String::new()),
-        lan: Mutex::new(None),
+        last_lan_device_id: Mutex::new(None),
+        lan: RwLock::new(None),
         session: RwLock::new(None),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
-        host: Mutex::new(None),
+        host: Mutex::new(HostSlot::default()),
         last_host_running: AtomicBool::new(false),
         host_allow_remote_assist: AtomicBool::new(false),
         host_allow_assist_file_transfer: AtomicBool::new(true),
@@ -284,7 +287,7 @@ fn signal_lifecycle_syncs_host_signal_client_without_deadlock() {
     let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (rt, temp_dir) = build_isolated_test_runtime("sig-lifecycle");
     let host = HostHandle::spawn(UiHostConfig::default()).expect("spawn local host handle");
-    *rt.host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+    rt.host.lock().unwrap_or_else(|e| e.into_inner()).handle = Some(host);
     rt.last_host_running.store(true, Ordering::Release);
 
     let sig = Arc::new(SignalClientHandle::spawn_with_options(
@@ -307,7 +310,12 @@ fn signal_lifecycle_syncs_host_signal_client_without_deadlock() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_none());
-    assert!(rt.host.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    assert!(rt
+        .host
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .handle
+        .is_none());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -592,7 +600,7 @@ fn external_lan_peer_injection_and_multi_addr_lookup_roundtrip() {
     use rc_client_core::lan_discovery::{LanDiscoveryConfig, LanDiscoveryHandle};
 
     let (rt, temp_dir) = build_isolated_test_runtime("lan-ext");
-    *rt.lan.lock().unwrap_or_else(|e| e.into_inner()) =
+    *rt.lan.write().unwrap_or_else(|e| e.into_inner()) =
         Some(LanDiscoveryHandle::spawn_with_config(
             100,
             "AndroidTest".to_string(),
@@ -611,6 +619,32 @@ fn external_lan_peer_injection_and_multi_addr_lookup_roundtrip() {
     rt.remove_external_lan_peer(4242);
     let after: Vec<String> = serde_json::from_str(&rt.lookup_lan_addrs_json("604928235")).unwrap();
     assert!(after.is_empty());
+
+    // Verify signed negative JVM Long (high-bit u64), camelCase aliases, and null addrs.
+    let high_bit_id: u64 = 0xf001_0002_0003_0004;
+    let signed_id: i64 = high_bit_id as i64;
+    let signed_json = format!(
+        r#"{{"instanceId": {signed_id}, "name": "SignedLongPeer", "addr": "192.168.1.44:9901", "addrs": null, "requiresPassword": true, "deviceId": "111222333"}}"#
+    );
+    assert!(rt.upsert_external_lan_peer_json(&signed_json));
+    let addrs_signed: Vec<String> =
+        serde_json::from_str(&rt.lookup_lan_addrs_json("111222333")).unwrap();
+    assert_eq!(addrs_signed, vec!["192.168.1.44:9901"]);
+    // Bit-preserving removal via jlong as u64.
+    rt.remove_external_lan_peer(signed_id as u64);
+    let after_signed: Vec<String> =
+        serde_json::from_str(&rt.lookup_lan_addrs_json("111222333")).unwrap();
+    assert!(after_signed.is_empty());
+
+    // Verify 16-hex string instanceId support.
+    assert!(rt.upsert_external_lan_peer_json(
+        r#"{"instanceId": "f001000200030005", "name": "HexPeer", "addr": "192.168.1.45:9901", "deviceId": "222333444"}"#,
+    ));
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&rt.lookup_lan_addrs_json("222333444")).unwrap(),
+        vec!["192.168.1.45:9901"]
+    );
+    rt.remove_external_lan_peer(0xf001_0002_0003_0005);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
