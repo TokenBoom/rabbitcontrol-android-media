@@ -313,6 +313,94 @@ fn signal_lifecycle_syncs_host_signal_client_without_deadlock() {
 }
 
 #[test]
+fn open_session_sends_explicit_takeover_after_busy_error() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn read_frame(conn: &mut TcpStream) -> Value {
+        let mut header = [0; 4];
+        conn.read_exact(&mut header).unwrap();
+        let len = u32::from_be_bytes(header) as usize;
+        assert!(len <= 65536);
+        let mut body = vec![0; len];
+        conn.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn write_frame(conn: &mut TcpStream, frame: Value) {
+        let body = serde_json::to_vec(&frame).unwrap();
+        conn.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+        conn.write_all(&body).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let signal_port = listener.local_addr().unwrap().port();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        assert_eq!(read_frame(&mut conn)["type"], "register");
+        write_frame(
+            &mut conn,
+            json!({
+                "type": "registered",
+                "device_id": "123456789",
+                "formatted_id": "123 456 789",
+                "relay_addr": "127.0.0.1:21117",
+            }),
+        );
+        for _ in 0..2 {
+            let request = loop {
+                let frame = read_frame(&mut conn);
+                if frame["type"] == "connect_request" {
+                    break frame;
+                }
+            };
+            assert_eq!(request["target_id"], "987654321");
+            seen_tx.send(request["takeover"].clone()).unwrap();
+            write_frame(
+                &mut conn,
+                json!({
+                    "type": "error",
+                    "code": "target_in_session",
+                    "message": "目标设备正在被控制",
+                }),
+            );
+        }
+    });
+
+    let (rt, temp_dir) = build_isolated_test_runtime("session-takeover");
+    let signal = SignalClientHandle::spawn(
+        ServerConfig {
+            enabled: true,
+            server_host: "127.0.0.1".into(),
+            signal_port,
+            use_https: false,
+            ..ServerConfig::default()
+        },
+        "android-takeover-test".into(),
+        Vec::new(),
+    );
+    *rt.signal.lock().unwrap() = Some(Arc::new(signal));
+
+    let mut request = json!({ "target": "987654321", "watchOnly": false, "toolsOnly": true });
+    for explicit in [false, true] {
+        if explicit {
+            request["takeover"] = json!(true);
+        }
+        let res = rt.open_session(serde_json::from_value(request.clone()).unwrap());
+        let err = res.expect_err("mock target is occupied");
+        assert_eq!(err.code, codes::SIGNAL_TARGET_IN_SESSION);
+    }
+
+    let flags: Vec<_> = seen_rx.into_iter().collect();
+    server.join().unwrap();
+    rt.stop_signal_and_session();
+    let _ = std::fs::remove_dir_all(temp_dir);
+    assert_eq!(flags, vec![json!(false), json!(true)]);
+}
+
+#[test]
 fn resolve_initial_stream_params_defaults_to_host_mode_and_14m_60fps() {
     assert_eq!(
         resolve_initial_stream_params(0, 0, 0, 0),
@@ -435,6 +523,7 @@ fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested
         password: None,
         watch_only: false,
         force_relay: false,
+        takeover: false,
         encrypt_connection: false,
         audio_enabled: true,
         clipboard_enabled: true,
