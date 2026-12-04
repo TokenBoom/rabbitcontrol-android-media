@@ -1,9 +1,10 @@
 //! Android-facing controller primitives & full native session runtime JNI bridge.
 
 use jni::objects::{JObject, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 use rc_client_core::input_bridge::normalize_pointer;
+use rc_client_core::platform::DeviceHardwareInfo;
 use rc_client_core::proxy::ProxyConfig;
 use rc_client_core::ui_error::{codes, resolve_ui_error, ErrorPlatform, IntoUiError, UiError};
 use rc_client_core::version::core_build_info;
@@ -87,6 +88,24 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_resolveUiErro
     let ui_err = resolve_ui_error(&raw_code, ErrorPlatform::Android, &[], None, raw_detail);
     let json_str = serde_json::to_string(&ui_err).unwrap_or_else(|_| "{}".to_string());
     string_to_jstr(&mut env, &json_str)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setDeviceHardwareInfo(
+    mut env: JNIEnv,
+    _: JObject,
+    cpu_model: JString,
+    memory_mb: jlong,
+    os_version: JString,
+    gpu_model: JString,
+) {
+    platform_android::set_device_hardware_info(DeviceHardwareInfo {
+        cpu_model: jstr_to_string(&mut env, &cpu_model).unwrap_or_default(),
+        total_memory_mb: u64::try_from(memory_mb).unwrap_or_default(),
+        os_version: jstr_to_string(&mut env, &os_version).unwrap_or_default(),
+        gpu_model: jstr_to_string(&mut env, &gpu_model).unwrap_or_default(),
+        mac_address: String::new(),
+    });
 }
 
 #[no_mangle]

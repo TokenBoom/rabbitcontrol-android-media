@@ -8,7 +8,8 @@ use rc_audio::{AudioBackendProvider, AudioCapture, AudioPlayer};
 use rc_capture::CaptureBackend;
 use rc_client_core::net_iface::{parse_raw_interfaces_json, RawNetworkInterface};
 use rc_client_core::platform::{
-    ClientPlatformHooks, HardwareRendererOutput, PlatformDisplayMode, PreallocatedRenderSurface,
+    ClientPlatformHooks, DeviceHardwareInfo, HardwareRendererOutput, PlatformDisplayMode,
+    PreallocatedRenderSurface,
 };
 use rc_client_core::proxy::{ProxyConfig, ProxyMode, ProxyProtocol};
 use rc_decode::Decoder;
@@ -151,6 +152,12 @@ impl PlatformMediaProvider for AndroidMediaProvider {
 
 struct AndroidPlatformHooks;
 
+static DEVICE_HARDWARE_INFO: OnceLock<DeviceHardwareInfo> = OnceLock::new();
+
+pub fn set_device_hardware_info(info: DeviceHardwareInfo) {
+    let _ = DEVICE_HARDWARE_INFO.set(info.sanitized());
+}
+
 impl ClientPlatformHooks for AndroidPlatformHooks {
     fn main_display_logical_resolution(&self) -> Option<Resolution> {
         Some(host_android::current_screen_resolution())
@@ -207,6 +214,10 @@ impl ClientPlatformHooks for AndroidPlatformHooks {
 
     fn resolve_system_proxy(&self) -> Option<ProxyConfig> {
         read_android_proxy_via_jni()
+    }
+
+    fn device_hardware_info(&self) -> DeviceHardwareInfo {
+        DEVICE_HARDWARE_INFO.get().cloned().unwrap_or_default()
     }
 }
 
@@ -463,6 +474,25 @@ mod tests {
     use super::*;
     use crate::ndk_media::{set_codec_candidates, CodecCandidate};
     use rc_encode::Codec;
+
+    #[test]
+    fn android_hardware_info_is_available_to_core() {
+        set_device_hardware_info(DeviceHardwareInfo {
+            cpu_model: "  Qualcomm SM8650  ".into(),
+            total_memory_mb: 16384,
+            os_version: "Android 15 (API 35)".into(),
+            gpu_model: "Adreno (TM) 750".into(),
+            ..DeviceHardwareInfo::default()
+        });
+        register_android_hooks();
+
+        let reported = rc_client_core::platform::device_hardware_info();
+        assert_eq!(reported.cpu_model, "Qualcomm SM8650");
+        assert_eq!(reported.total_memory_mb, 16384);
+        assert_eq!(reported.os_version, "Android 15 (API 35)");
+        assert_eq!(reported.gpu_model, "Adreno (TM) 750");
+        assert!(reported.mac_address.is_empty());
+    }
 
     #[test]
     fn host_encode_is_h264_only_while_client_decode_advertises_hevc_and_av1() {
