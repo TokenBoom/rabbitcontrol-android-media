@@ -69,18 +69,18 @@ impl AndroidRuntime {
     pub fn start_host(&self, req: StartHostRequest) -> Result<Value, UiError> {
         self.stop_host();
 
-        if let Some(did) = self
+        // Bind `local_did` before `if let` so the `signal_snapshot` MutexGuard drops before blocking HTTPS I/O.
+        let local_did = self
             .signal_snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .device_id
-            .clone()
-        {
-            let _ = self.auth.ensure_device_cert(&did);
+            .clone();
+        if let Some(local_did) = local_did {
+            let _ = self.auth.ensure_device_cert(&local_did);
         }
 
         let mtls_config = self.build_mtls_bundle(None, None);
-        let has_mtls = mtls_config.is_some();
         let owner_verifier = self.build_owner_verifier();
         let owner_ready = owner_verifier.is_some();
 
@@ -133,7 +133,7 @@ impl AndroidRuntime {
             allow_remote_assist: req.allow_remote_assist,
             owner_verifier,
             mtls_config,
-            accept_mtls_lan: has_mtls,
+            accept_mtls_lan: true,
             forbid_passwordless_auto_approve: false,
             allow_assist_file_transfer: req.allow_assist_file_transfer,
             ..Default::default()

@@ -43,7 +43,7 @@ use crate::platform_android::register_android_hooks;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenSessionRequest {
-    /// Either a 9-digit device code or `ip:port`.
+    /// 9-digit device code (raw `ip:port` is not supported).
     pub target: String,
     pub password: Option<String>,
     pub watch_only: bool,
@@ -51,7 +51,9 @@ pub struct OpenSessionRequest {
     pub force_relay: bool,
     #[serde(default)]
     pub takeover: bool,
+    /// Legacy compatibility field; mTLS 1.3 is always enforced unconditionally.
     #[serde(default = "default_true")]
+    #[allow(dead_code)]
     pub encrypt_connection: bool,
     #[serde(default = "default_true")]
     pub audio_enabled: bool,

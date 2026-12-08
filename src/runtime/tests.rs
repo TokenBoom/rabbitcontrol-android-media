@@ -666,7 +666,7 @@ fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested
     set_prefer_hardware_decode(false);
 
     let req = OpenSessionRequest {
-        target: "127.0.0.1:9901".to_string(),
+        target: "604928235".to_string(),
         password: None,
         watch_only: false,
         force_relay: false,
@@ -683,7 +683,7 @@ fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested
     };
     let cfg = build_ui_session_config(
         &req,
-        SocketAddr::from(([127, 0, 0, 1], 9901)),
+        SocketAddr::from(([0, 0, 0, 0], 0)),
         0,
         0,
         60,
@@ -697,17 +697,21 @@ fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested
         None,
         Vec::new(),
         None,
-        None,
+        Some("604928235".to_string()),
         None,
         Some("test-android".to_string()),
     );
     assert!(cfg.prefer_hardware);
     assert!(!cfg.prefer_hardware_decode);
+    assert!(
+        cfg.encrypt_connection,
+        "build_ui_session_config must enforce encrypt_connection = true"
+    );
 
     set_prefer_hardware_decode(true);
     let hw_cfg = build_ui_session_config(
         &req,
-        SocketAddr::from(([127, 0, 0, 1], 9901)),
+        SocketAddr::from(([0, 0, 0, 0], 0)),
         0,
         0,
         60,
@@ -721,14 +725,41 @@ fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested
         None,
         Vec::new(),
         None,
-        None,
+        Some("604928235".to_string()),
         None,
         Some("test-android".to_string()),
     );
     assert!(hw_cfg.prefer_hardware);
     assert!(hw_cfg.prefer_hardware_decode);
+    assert!(hw_cfg.encrypt_connection);
 
     set_prefer_hardware_decode(prev);
+}
+
+#[test]
+fn open_session_rejects_raw_ip_target_with_validation_invalid_input() {
+    let (rt, temp_dir) = build_isolated_test_runtime("reject-raw-ip");
+    let req = OpenSessionRequest {
+        target: "192.168.1.10:9901".to_string(),
+        password: None,
+        watch_only: false,
+        force_relay: false,
+        takeover: false,
+        encrypt_connection: false,
+        audio_enabled: true,
+        clipboard_enabled: true,
+        width: 0,
+        height: 0,
+        fps: 60,
+        bitrate_bps: 14_000_000,
+        connection_mode: None,
+        tools_only: false,
+    };
+    let err = rt
+        .open_session(req)
+        .expect_err("raw ip:port target must be rejected");
+    assert_eq!(err.code, codes::VALIDATION_INVALID_INPUT);
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[test]

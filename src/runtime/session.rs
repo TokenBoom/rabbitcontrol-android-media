@@ -5,10 +5,7 @@ use std::time::Duration;
 
 use rc_client_core::app_prefs::ConnectionMode;
 use rc_client_core::display_ctrl::{DisplayControlMsg, StreamCodec};
-use rc_client_core::model::parse_connect_target;
-use rc_client_core::server_config::{
-    format_host_port, parse_device_id_input, ServerConnectionState,
-};
+use rc_client_core::server_config::{parse_device_id_input, ServerConnectionState};
 use rc_client_core::session_bridge::{
     SessionCommand, SessionHandle, SessionMtlsBundle, SessionUpdate, UiSessionConfig,
 };
@@ -43,7 +40,7 @@ pub(super) fn build_ui_session_config(
     init_bps: u32,
     connection_mode: ConnectionMode,
     force_relay: bool,
-    encrypt_connection: bool,
+    _encrypt_connection: bool,
     relay_grant: Option<ConnectGrant>,
     mtls_config: Option<SessionMtlsBundle>,
     owner_grant: Option<rc_client_core::cert_manager::OwnerGrantPayload>,
@@ -72,7 +69,8 @@ pub(super) fn build_ui_session_config(
     cfg.force_relay = force_relay;
     cfg.connection_mode = connection_mode;
     cfg.tools_only = req.tools_only;
-    cfg.encrypt_connection = encrypt_connection;
+    // mTLS 1.3 is enforced unconditionally across all paths.
+    cfg.encrypt_connection = true;
     cfg.mtls_config = mtls_config;
     cfg.owner_grant = owner_grant;
     cfg.owner_signer = owner_signer;
@@ -93,85 +91,67 @@ impl AndroidRuntime {
         let (connection_mode, force_relay) =
             resolve_connection_mode_and_relay(req.connection_mode.as_deref(), req.force_relay);
 
-        let (connect_addr, relay_grant, lan_direct_addrs, target_device_id): (
-            SocketAddr,
-            Option<ConnectGrant>,
-            Vec<SocketAddr>,
-            Option<String>,
-        ) = if let Some(did) = parse_device_id_input(trimmed) {
-            // Ensure signal is running and wait briefly if currently connecting.
-            self.ensure_signal_started();
-            let sig_clone = {
-                let g = self.signal.lock().unwrap_or_else(|e| e.into_inner());
-                g.clone()
-            };
-            let sig = sig_clone.ok_or_else(|| {
-                resolve_ui_error(
-                    codes::SIGNAL_NOT_STARTED,
-                    ErrorPlatform::Android,
-                    &[],
-                    None,
-                    Some("信令尚未连接，请先登录并等待服务器连接就绪".to_string()),
-                )
-            })?;
-            let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while sig.status().state != ServerConnectionState::Connected {
-                if self.session_epoch.load(Ordering::Acquire) != my_epoch {
-                    return Ok(json!({ "cancelled": true }));
-                }
-                if std::time::Instant::now() >= wait_deadline {
-                    let st = sig.status();
-                    let detail = st
-                        .error_message
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("{:?}", st.state));
-                    return Err(classify_signal_error(&detail, ErrorPlatform::Android));
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            }
+        let Some(did) = parse_device_id_input(trimmed) else {
+            return Err(resolve_ui_error(
+                codes::VALIDATION_INVALID_INPUT,
+                ErrorPlatform::Android,
+                &[],
+                None,
+                Some("请输入 9 位设备码".to_string()),
+            ));
+        };
 
-            let grant = sig
-                .request_connect_with_takeover(&did, Duration::from_secs(12), req.takeover)
-                .map_err(|detail| classify_signal_error(&detail, ErrorPlatform::Android))?;
+        // Ensure signal is running and wait briefly if currently connecting.
+        self.ensure_signal_started();
+        let sig_clone = {
+            let g = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+            g.clone()
+        };
+        let sig = sig_clone.ok_or_else(|| {
+            resolve_ui_error(
+                codes::SIGNAL_NOT_STARTED,
+                ErrorPlatform::Android,
+                &[],
+                None,
+                Some("信令尚未连接，请先登录并等待服务器连接就绪".to_string()),
+            )
+        })?;
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sig.status().state != ServerConnectionState::Connected {
             if self.session_epoch.load(Ordering::Acquire) != my_epoch {
                 return Ok(json!({ "cancelled": true }));
             }
+            if std::time::Instant::now() >= wait_deadline {
+                let st = sig.status();
+                let detail = st
+                    .error_message
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("{:?}", st.state));
+                return Err(classify_signal_error(&detail, ErrorPlatform::Android));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
 
-            let lan_addrs = if !force_relay {
-                self.lan
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|h| h.lookup_lan_addrs(&did))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            (
-                SocketAddr::from(([0, 0, 0, 0], 0)),
-                Some(grant),
-                lan_addrs,
-                Some(did),
-            )
-        } else {
-            let addr = parse_connect_target(trimmed).map_err(|detail| {
-                resolve_ui_error(
-                    codes::VALIDATION_INVALID_INPUT,
-                    ErrorPlatform::Android,
-                    &[],
-                    None,
-                    Some(detail),
-                )
-            })?;
-            (addr, None, Vec::new(), None)
-        };
+        let grant = sig
+            .request_connect_with_takeover(&did, Duration::from_secs(12), req.takeover)
+            .map_err(|detail| classify_signal_error(&detail, ErrorPlatform::Android))?;
+        if self.session_epoch.load(Ordering::Acquire) != my_epoch {
+            return Ok(json!({ "cancelled": true }));
+        }
 
-        let is_direct_ip = target_device_id.is_none();
-        let encrypt_connection = if is_direct_ip {
-            false
+        let lan_direct_addrs = if !force_relay {
+            self.lan
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|h| h.lookup_lan_addrs(&did))
+                .unwrap_or_default()
         } else {
-            req.encrypt_connection
+            Vec::new()
         };
+        let connect_addr = SocketAddr::from(([0, 0, 0, 0], 0));
+        let relay_grant = Some(grant);
+        let encrypt_connection = true;
 
         let owner_grant = relay_grant.as_ref().and_then(|g| g.owner_grant.clone());
         let owner_signer = match owner_grant.as_ref() {
@@ -198,21 +178,22 @@ impl AndroidRuntime {
         };
 
         // Ensure device cert is issued before building mTLS bundle when possible.
+        // Bind `local_did` first so the `signal_snapshot` MutexGuard drops before blocking HTTPS I/O.
         let mut cert_err: Option<UiError> = None;
-        if let Some(did) = self
+        let local_did = self
             .signal_snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .device_id
-            .clone()
-        {
-            if let Err(e) = self.auth.ensure_device_cert(&did) {
+            .clone();
+        if let Some(local_did) = local_did {
+            if let Err(e) = self.auth.ensure_device_cert(&local_did) {
                 cert_err = Some(e.to_ui_error(ErrorPlatform::Android));
             }
         }
 
-        let mtls_config = self.build_mtls_bundle(target_device_id.clone(), expected_peer_user_id);
-        if encrypt_connection && mtls_config.is_none() {
+        let mtls_config = self.build_mtls_bundle(Some(did.clone()), expected_peer_user_id);
+        if mtls_config.is_none() {
             return Err(cert_err.unwrap_or_else(|| {
                 resolve_ui_error(
                     codes::PKI_CERT_MISSING,
@@ -226,7 +207,7 @@ impl AndroidRuntime {
 
         // Follow host current display mode and auto-HiDPI by default (width = 0, height = 0)
         // with core v0.2.12 defaults (60fps / 14 Mbps) unless explicitly overridden.
-        let is_lan_route = is_direct_ip || !lan_direct_addrs.is_empty();
+        let is_lan_route = !lan_direct_addrs.is_empty();
         let (init_w, init_h, init_fps, init_bps) =
             resolve_initial_stream_params(req.width, req.height, req.fps, req.bitrate_bps);
 
@@ -251,7 +232,7 @@ impl AndroidRuntime {
             owner_signer,
             lan_direct_addrs,
             signal_client,
-            target_device_id.clone(),
+            Some(did.clone()),
             self.current_device_id(),
             Some(self.device_name()),
         );
@@ -264,20 +245,33 @@ impl AndroidRuntime {
 
         reset_media_diagnostics();
         let handle = SessionHandle::spawn_with_surface(ui_cfg, None);
-        let superseded = self
-            .session
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(handle);
-        self.last_session_running.store(true, Ordering::Release);
-        drop(superseded);
+        let install_result = {
+            let mut slot = self.session.write().unwrap_or_else(|e| e.into_inner());
+            if self.session_epoch.load(Ordering::Acquire) != my_epoch {
+                Err(handle)
+            } else {
+                let prev = slot.replace(handle);
+                self.last_session_running.store(true, Ordering::Release);
+                Ok(prev)
+            }
+        };
+        match install_result {
+            Ok(superseded) => {
+                if let Some(prev) = superseded {
+                    prev.join();
+                }
+            }
+            Err(stale_handle) => {
+                stale_handle.join();
+                return Ok(json!({ "cancelled": true }));
+            }
+        }
 
         Ok(json!({
             "started": true,
             "epoch": my_epoch,
             "lanHint": is_lan_route,
-            "targetLabel": target_device_id
-                .unwrap_or_else(|| format_host_port(&connect_addr.ip().to_string(), connect_addr.port())),
+            "targetLabel": did,
         }))
     }
 
