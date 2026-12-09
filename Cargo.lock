@@ -651,6 +651,8 @@ dependencies = [
  "rc-session",
  "rc-tools",
  "rc-types",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
 ]

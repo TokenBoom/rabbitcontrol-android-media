@@ -43,7 +43,7 @@ impl AndroidRuntime {
                 let client = AuthHttpClient::new(
                     cfg.server_host.clone(),
                     cfg.api_port,
-                    cfg.use_https,
+                    true,
                     cfg.ca_cert_pem.clone(),
                 )
                 .ok()?;
