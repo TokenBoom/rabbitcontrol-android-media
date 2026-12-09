@@ -63,3 +63,42 @@ fn resolve_ui_error_uses_android_platform_overrides() {
     assert_eq!(acc.code, "platform.android.accessibility_denied");
     assert!(!acc.message.is_empty());
 }
+
+#[test]
+fn ffi_guard_catches_panics_for_primitive_and_void_jni_entries() {
+    assert_eq!(
+        ffi_guard::catch_unwind_jboolean(|| -> jboolean { panic!("simulated bool panic") }),
+        jni::sys::JNI_FALSE
+    );
+    assert_eq!(
+        ffi_guard::catch_unwind_jint(-1, || -> jint { panic!("simulated int panic") }),
+        -1
+    );
+    assert_eq!(ffi_guard::catch_unwind_jint(-1, || 42), 42);
+    ffi_guard::catch_unwind_void(|| panic!("simulated void panic"));
+
+    struct PanickingDrop;
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            panic!("secondary panic during payload drop");
+        }
+    }
+    ffi_guard::catch_unwind_void(|| std::panic::panic_any(PanickingDrop));
+
+    assert_eq!(
+        ffi_guard::sanitize_panic_message("line1\nline2\0\r\t"),
+        "line1 line2"
+    );
+    let long_msg = "a".repeat(400);
+    let sanitized_long = ffi_guard::sanitize_panic_message(&long_msg);
+    assert!(sanitized_long.ends_with("..."));
+    assert_eq!(sanitized_long.chars().count(), 259);
+    assert_eq!(
+        ffi_guard::sanitize_panic_message("failed with password=hunter2"),
+        "[redacted sensitive panic payload]"
+    );
+    assert_eq!(
+        ffi_guard::sanitize_panic_message("Bearer eyJabc123"),
+        "[redacted sensitive panic payload]"
+    );
+}

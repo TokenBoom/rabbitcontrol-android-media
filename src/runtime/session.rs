@@ -244,7 +244,15 @@ impl AndroidRuntime {
         }
 
         reset_media_diagnostics();
-        let handle = SessionHandle::spawn_with_surface(ui_cfg, None);
+        let handle = SessionHandle::try_spawn_with_surface(ui_cfg, None).map_err(|err| {
+            resolve_ui_error(
+                codes::COMMON_UNKNOWN,
+                ErrorPlatform::Android,
+                &[],
+                None,
+                Some(format!("启动会话线程失败: {err}")),
+            )
+        })?;
         let install_result = {
             let mut slot = self.session.write().unwrap_or_else(|e| e.into_inner());
             if self.session_epoch.load(Ordering::Acquire) != my_epoch {

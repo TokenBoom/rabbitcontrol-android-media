@@ -515,31 +515,33 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_account(
     _: JObject,
     raw: JString,
 ) -> jstring {
-    let Ok(input) = env.get_string(&raw) else {
-        return ptr::null_mut();
-    };
-    let input: String = input.into();
-    let result = serde_json::from_str::<Value>(&input)
-        .map_err(|_| AuthClientError::Config("无效的账号请求".into()))
-        .and_then(|args| request(&args));
-    match result {
-        Ok(response) => env
-            .new_string(response.to_string())
-            .map_or(ptr::null_mut(), JString::into_raw),
-        Err(error) => {
-            let class = if error.is_unauthorized()
-                || error.is_token_reuse()
-                || matches!(error, AuthClientError::ReloginRequired(_))
-            {
-                "java/lang/SecurityException"
-            } else {
-                "java/lang/IllegalStateException"
-            };
-            let ui_err = error.to_ui_error(ErrorPlatform::Android);
-            crate::throw_ui_error(&mut env, class, &ui_err);
-            ptr::null_mut()
+    crate::ffi_guard::catch_unwind_jstring(&mut env, true, |env| {
+        let Ok(input) = env.get_string(&raw) else {
+            return ptr::null_mut();
+        };
+        let input: String = input.into();
+        let result = serde_json::from_str::<Value>(&input)
+            .map_err(|_| AuthClientError::Config("无效的账号请求".into()))
+            .and_then(|args| request(&args));
+        match result {
+            Ok(response) => env
+                .new_string(response.to_string())
+                .map_or(ptr::null_mut(), JString::into_raw),
+            Err(error) => {
+                let class = if error.is_unauthorized()
+                    || error.is_token_reuse()
+                    || matches!(error, AuthClientError::ReloginRequired(_))
+                {
+                    "java/lang/SecurityException"
+                } else {
+                    "java/lang/IllegalStateException"
+                };
+                let ui_err = error.to_ui_error(ErrorPlatform::Android);
+                crate::throw_ui_error(env, class, &ui_err);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]

@@ -15,19 +15,27 @@ use std::ptr;
 
 mod account;
 mod annexb;
+mod ffi_guard;
 mod host_android;
 mod ndk_audio;
 mod ndk_media;
 mod platform_android;
 mod runtime;
 
+use ffi_guard::{
+    catch_unwind_jboolean, catch_unwind_jbytearray, catch_unwind_jint, catch_unwind_jstring,
+    catch_unwind_jstring_or_fallback, catch_unwind_void,
+};
+
 pub const CORE_ABI_VERSION: u32 = rc_client_core::version::CORE_ABI_VERSION;
 
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn JNI_OnLoad(vm: jni::JavaVM, _: *mut std::ffi::c_void) -> jni::sys::jint {
-    platform_android::set_cached_java_vm(vm);
-    jni::sys::JNI_VERSION_1_6
+    catch_unwind_jint(jni::sys::JNI_ERR, || {
+        platform_android::set_cached_java_vm(vm);
+        jni::sys::JNI_VERSION_1_6
+    })
 }
 
 pub fn core_info_json() -> Value {
@@ -80,7 +88,9 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_coreInfo(
     mut env: JNIEnv,
     _: JObject,
 ) -> jstring {
-    string_to_jstr(&mut env, &core_info_json().to_string())
+    catch_unwind_jstring(&mut env, true, |env| {
+        string_to_jstr(env, &core_info_json().to_string())
+    })
 }
 
 #[no_mangle]
@@ -90,12 +100,14 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_resolveUiErro
     code: JString,
     detail: JString,
 ) -> jstring {
-    let raw_code =
-        jstr_to_string(&mut env, &code).unwrap_or_else(|| codes::COMMON_UNKNOWN.to_string());
-    let raw_detail = jstr_to_string(&mut env, &detail).filter(|s| !s.trim().is_empty());
-    let ui_err = resolve_ui_error(&raw_code, ErrorPlatform::Android, &[], None, raw_detail);
-    let json_str = serde_json::to_string(&ui_err).unwrap_or_else(|_| "{}".to_string());
-    string_to_jstr(&mut env, &json_str)
+    catch_unwind_jstring_or_fallback(&mut env, "{}", |env| {
+        let raw_code =
+            jstr_to_string(env, &code).unwrap_or_else(|| codes::COMMON_UNKNOWN.to_string());
+        let raw_detail = jstr_to_string(env, &detail).filter(|s| !s.trim().is_empty());
+        let ui_err = resolve_ui_error(&raw_code, ErrorPlatform::Android, &[], None, raw_detail);
+        let json_str = serde_json::to_string(&ui_err).unwrap_or_else(|_| "{}".to_string());
+        string_to_jstr(env, &json_str)
+    })
 }
 
 #[no_mangle]
@@ -107,12 +119,14 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setDeviceHard
     os_version: JString,
     gpu_model: JString,
 ) {
-    platform_android::set_device_hardware_info(DeviceHardwareInfo {
-        cpu_model: jstr_to_string(&mut env, &cpu_model).unwrap_or_default(),
-        total_memory_mb: u64::try_from(memory_mb).unwrap_or_default(),
-        os_version: jstr_to_string(&mut env, &os_version).unwrap_or_default(),
-        gpu_model: jstr_to_string(&mut env, &gpu_model).unwrap_or_default(),
-        mac_address: String::new(),
+    catch_unwind_void(|| {
+        platform_android::set_device_hardware_info(DeviceHardwareInfo {
+            cpu_model: jstr_to_string(&mut env, &cpu_model).unwrap_or_default(),
+            total_memory_mb: u64::try_from(memory_mb).unwrap_or_default(),
+            os_version: jstr_to_string(&mut env, &os_version).unwrap_or_default(),
+            gpu_model: jstr_to_string(&mut env, &gpu_model).unwrap_or_default(),
+            mac_address: String::new(),
+        });
     });
 }
 
@@ -125,35 +139,37 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_initRuntime(
     device_key: JString,
     codecs_json: JString,
 ) -> jstring {
-    platform_android::cache_java_vm(&env);
-    let Some(dir) = jstr_to_string(&mut env, &files_dir) else {
-        throw_resolved_ui_error(
-            &mut env,
-            codes::VALIDATION_INVALID_INPUT,
-            Some("无效的 filesDir".to_string()),
-        );
-        return ptr::null_mut();
-    };
-    let name = jstr_to_string(&mut env, &device_name).unwrap_or_else(|| "Android".to_string());
-    let stable_device_key = jstr_to_string(&mut env, &device_key);
-    let codecs_raw = jstr_to_string(&mut env, &codecs_json).unwrap_or_else(|| "[]".to_string());
-    let codecs: Vec<ndk_media::CodecCandidate> =
-        serde_json::from_str(&codecs_raw).unwrap_or_default();
+    catch_unwind_jstring(&mut env, true, |env| {
+        platform_android::cache_java_vm(env);
+        let Some(dir) = jstr_to_string(env, &files_dir) else {
+            throw_resolved_ui_error(
+                env,
+                codes::VALIDATION_INVALID_INPUT,
+                Some("无效的 filesDir".to_string()),
+            );
+            return ptr::null_mut();
+        };
+        let name = jstr_to_string(env, &device_name).unwrap_or_else(|| "Android".to_string());
+        let stable_device_key = jstr_to_string(env, &device_key);
+        let codecs_raw = jstr_to_string(env, &codecs_json).unwrap_or_else(|| "[]".to_string());
+        let codecs: Vec<ndk_media::CodecCandidate> =
+            serde_json::from_str(&codecs_raw).unwrap_or_default();
 
-    match runtime::init_runtime(PathBuf::from(dir), name, stable_device_key, codecs) {
-        Ok(rt) => string_to_jstr(
-            &mut env,
-            &json!({
-                "deviceKey": rt.device_key(),
-                "devicePubkey": rt.cert_manager().device_pubkey_hex(),
-            })
-            .to_string(),
-        ),
-        Err(err) => {
-            throw_ui_error(&mut env, "java/lang/IllegalStateException", &err);
-            ptr::null_mut()
+        match runtime::init_runtime(PathBuf::from(dir), name, stable_device_key, codecs) {
+            Ok(rt) => string_to_jstr(
+                env,
+                &json!({
+                    "deviceKey": rt.device_key(),
+                    "devicePubkey": rt.cert_manager().device_pubkey_hex(),
+                })
+                .to_string(),
+            ),
+            Err(err) => {
+                throw_ui_error(env, "java/lang/IllegalStateException", &err);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -162,12 +178,14 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_deviceId(
     _: JObject,
     raw: JString,
 ) -> jstring {
-    let Some(input) = jstr_to_string(&mut env, &raw) else {
-        return ptr::null_mut();
-    };
-    rc_client_core::server_config::parse_device_id_input(&input)
-        .and_then(|id| env.new_string(id).ok())
-        .map_or(ptr::null_mut(), JString::into_raw)
+    catch_unwind_jstring(&mut env, false, |env| {
+        let Some(input) = jstr_to_string(env, &raw) else {
+            return ptr::null_mut();
+        };
+        rc_client_core::server_config::parse_device_id_input(&input)
+            .and_then(|id| env.new_string(id).ok())
+            .map_or(ptr::null_mut(), JString::into_raw)
+    })
 }
 
 #[no_mangle]
@@ -179,8 +197,10 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pointer(
     width: jint,
     height: jint,
 ) -> jint {
-    let (x, y) = normalize_pointer(x.into(), y.into(), width.into(), height.into());
-    (u32::from(x) << 16 | u32::from(y)) as jint
+    catch_unwind_jint(0, || {
+        let (x, y) = normalize_pointer(x.into(), y.into(), width.into(), height.into());
+        (u32::from(x) << 16 | u32::from(y)) as jint
+    })
 }
 
 fn input(kind: jint, a: jint, b: jint) -> Option<InputEvent> {
@@ -220,16 +240,18 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_encodeInput(
     a: jint,
     b: jint,
 ) -> jbyteArray {
-    let Some(event) = input(kind, a, b) else {
-        let _ = env.throw_new("java/lang/IllegalArgumentException", "无效的输入事件");
-        return ptr::null_mut();
-    };
-    let mut bytes = Vec::with_capacity(8);
-    encode_events(&[event], &mut bytes);
-    match env.byte_array_from_slice(&bytes) {
-        Ok(result) => result.into_raw(),
-        Err(_) => ptr::null_mut(),
-    }
+    catch_unwind_jbytearray(&mut env, true, |env| {
+        let Some(event) = input(kind, a, b) else {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", "无效的输入事件");
+            return ptr::null_mut();
+        };
+        let mut bytes = Vec::with_capacity(8);
+        encode_events(&[event], &mut bytes);
+        match env.byte_array_from_slice(&bytes) {
+            Ok(result) => result.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    })
 }
 
 #[no_mangle]
@@ -238,20 +260,22 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_attachSurface
     _: JObject,
     surface: JObject,
 ) {
-    platform_android::cache_java_vm(&env);
-    #[cfg(target_os = "android")]
-    {
-        if surface.is_null() {
-            ndk_media::detach_surface();
-        } else {
-            ndk_media::attach_surface(&mut env, surface);
-            if let Some(rt) = runtime::global_runtime() {
-                rt.request_idr();
+    catch_unwind_void(|| {
+        platform_android::cache_java_vm(&env);
+        #[cfg(target_os = "android")]
+        {
+            if surface.is_null() {
+                ndk_media::detach_surface();
+            } else {
+                ndk_media::attach_surface(&mut env, surface);
+                if let Some(rt) = runtime::global_runtime() {
+                    rt.request_idr();
+                }
             }
         }
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = (&mut env, surface);
+        #[cfg(not(target_os = "android"))]
+        let _ = (&mut env, surface);
+    });
 }
 
 #[no_mangle]
@@ -259,7 +283,7 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_detachSurface
     _: JNIEnv,
     _: JObject,
 ) {
-    ndk_media::detach_surface();
+    catch_unwind_void(ndk_media::detach_surface);
 }
 
 #[no_mangle]
@@ -267,13 +291,15 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pollSignalEve
     mut env: JNIEnv,
     _: JObject,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        return ptr::null_mut();
-    };
-    match rt.poll_signal_events() {
-        Some(val) => string_to_jstr(&mut env, &val.to_string()),
-        None => ptr::null_mut(),
-    }
+    catch_unwind_jstring(&mut env, false, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            return ptr::null_mut();
+        };
+        match rt.poll_signal_events() {
+            Some(val) => string_to_jstr(env, &val.to_string()),
+            None => ptr::null_mut(),
+        }
+    })
 }
 
 #[no_mangle]
@@ -281,9 +307,11 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_onNetworkChan
     _: JNIEnv,
     _: JObject,
 ) {
-    if let Some(rt) = runtime::global_runtime() {
-        rt.on_network_changed();
-    }
+    catch_unwind_void(|| {
+        if let Some(rt) = runtime::global_runtime() {
+            rt.on_network_changed();
+        }
+    });
 }
 
 #[no_mangle]
@@ -291,13 +319,12 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_getUpnpStatus
     mut env: JNIEnv,
     _: JObject,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        return string_to_jstr(
-            &mut env,
-            r#"{"enabled":false,"status":{"state":"disabled"}}"#,
-        );
-    };
-    string_to_jstr(&mut env, &rt.upnp_status_payload().to_string())
+    catch_unwind_jstring(&mut env, true, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            return string_to_jstr(env, r#"{"enabled":false,"status":{"state":"disabled"}}"#);
+        };
+        string_to_jstr(env, &rt.upnp_status_payload().to_string())
+    })
 }
 
 #[no_mangle]
@@ -306,13 +333,12 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setUpnpEnable
     _: JObject,
     enabled: jboolean,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        return string_to_jstr(
-            &mut env,
-            r#"{"enabled":false,"status":{"state":"disabled"}}"#,
-        );
-    };
-    string_to_jstr(&mut env, &rt.set_upnp_enabled(enabled != 0).to_string())
+    catch_unwind_jstring(&mut env, true, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            return string_to_jstr(env, r#"{"enabled":false,"status":{"state":"disabled"}}"#);
+        };
+        string_to_jstr(env, &rt.set_upnp_enabled(enabled != 0).to_string())
+    })
 }
 
 #[no_mangle]
@@ -321,36 +347,38 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_openSession(
     _: JObject,
     request_json: JString,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        throw_resolved_ui_error(&mut env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
-        return ptr::null_mut();
-    };
-    let Some(raw) = jstr_to_string(&mut env, &request_json) else {
-        throw_resolved_ui_error(
-            &mut env,
-            codes::VALIDATION_INVALID_INPUT,
-            Some("无效的会话请求".to_string()),
-        );
-        return ptr::null_mut();
-    };
-    let req: runtime::OpenSessionRequest = match serde_json::from_str(&raw) {
-        Ok(r) => r,
-        Err(e) => {
+    catch_unwind_jstring(&mut env, true, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            throw_resolved_ui_error(env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
+            return ptr::null_mut();
+        };
+        let Some(raw) = jstr_to_string(env, &request_json) else {
             throw_resolved_ui_error(
-                &mut env,
-                codes::VALIDATION_INVALID_JSON,
-                Some(format!("解析会话请求失败: {e}")),
+                env,
+                codes::VALIDATION_INVALID_INPUT,
+                Some("无效的会话请求".to_string()),
             );
             return ptr::null_mut();
+        };
+        let req: runtime::OpenSessionRequest = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => {
+                throw_resolved_ui_error(
+                    env,
+                    codes::VALIDATION_INVALID_JSON,
+                    Some(format!("解析会话请求失败: {e}")),
+                );
+                return ptr::null_mut();
+            }
+        };
+        match rt.open_session(req) {
+            Ok(val) => string_to_jstr(env, &val.to_string()),
+            Err(err) => {
+                throw_ui_error(env, "java/lang/IllegalStateException", &err);
+                ptr::null_mut()
+            }
         }
-    };
-    match rt.open_session(req) {
-        Ok(val) => string_to_jstr(&mut env, &val.to_string()),
-        Err(err) => {
-            throw_ui_error(&mut env, "java/lang/IllegalStateException", &err);
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -359,9 +387,11 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_disconnectSes
     _: JObject,
     lock_remote: jboolean,
 ) {
-    if let Some(rt) = runtime::global_runtime() {
-        rt.disconnect_session(lock_remote != 0);
-    }
+    catch_unwind_void(|| {
+        if let Some(rt) = runtime::global_runtime() {
+            rt.disconnect_session(lock_remote != 0);
+        }
+    });
 }
 
 #[no_mangle]
@@ -370,12 +400,14 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setPreferHard
     _: JObject,
     prefer_hardware: jboolean,
 ) {
-    let prefer_hw = prefer_hardware != 0;
-    if let Some(rt) = runtime::global_runtime() {
-        rt.set_decode_mode(prefer_hw);
-    } else {
-        crate::ndk_media::set_prefer_hardware_decode(prefer_hw);
-    }
+    catch_unwind_void(|| {
+        let prefer_hw = prefer_hardware != 0;
+        if let Some(rt) = runtime::global_runtime() {
+            rt.set_decode_mode(prefer_hw);
+        } else {
+            crate::ndk_media::set_prefer_hardware_decode(prefer_hw);
+        }
+    });
 }
 
 #[no_mangle]
@@ -384,15 +416,17 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendSessionCo
     _: JObject,
     command_json: JString,
 ) {
-    let Some(rt) = runtime::global_runtime() else {
-        return;
-    };
-    let Some(raw) = jstr_to_string(&mut env, &command_json) else {
-        return;
-    };
-    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-        let _ = rt.send_command(&val);
-    }
+    catch_unwind_void(|| {
+        let Some(rt) = runtime::global_runtime() else {
+            return;
+        };
+        let Some(raw) = jstr_to_string(&mut env, &command_json) else {
+            return;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let _ = rt.send_command(&val);
+        }
+    });
 }
 
 #[no_mangle]
@@ -401,13 +435,15 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pollSessionUp
     _: JObject,
     include_media: jboolean,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        return ptr::null_mut();
-    };
-    match rt.poll_session_updates(include_media != 0) {
-        Some(val) => string_to_jstr(&mut env, &val.to_string()),
-        None => ptr::null_mut(),
-    }
+    catch_unwind_jstring(&mut env, false, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            return ptr::null_mut();
+        };
+        match rt.poll_session_updates(include_media != 0) {
+            Some(val) => string_to_jstr(env, &val.to_string()),
+            None => ptr::null_mut(),
+        }
+    })
 }
 
 #[no_mangle]
@@ -417,13 +453,15 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendMouseMove
     x: jint,
     y: jint,
 ) {
-    if let (Some(rt), Ok(nx), Ok(ny)) = (
-        runtime::global_runtime(),
-        u16::try_from(x),
-        u16::try_from(y),
-    ) {
-        rt.send_input_event(InputEvent::MouseMove { x: nx, y: ny });
-    }
+    catch_unwind_void(|| {
+        if let (Some(rt), Ok(nx), Ok(ny)) = (
+            runtime::global_runtime(),
+            u16::try_from(x),
+            u16::try_from(y),
+        ) {
+            rt.send_input_event(InputEvent::MouseMove { x: nx, y: ny });
+        }
+    });
 }
 
 #[no_mangle]
@@ -433,15 +471,17 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendMouseButt
     button: jint,
     pressed: jboolean,
 ) {
-    if let (Some(rt), Some(btn)) = (
-        runtime::global_runtime(),
-        runtime::decode_mouse_button(button),
-    ) {
-        rt.send_input_event(InputEvent::MouseButton {
-            button: btn,
-            pressed: pressed != 0,
-        });
-    }
+    catch_unwind_void(|| {
+        if let (Some(rt), Some(btn)) = (
+            runtime::global_runtime(),
+            runtime::decode_mouse_button(button),
+        ) {
+            rt.send_input_event(InputEvent::MouseButton {
+                button: btn,
+                pressed: pressed != 0,
+            });
+        }
+    });
 }
 
 #[no_mangle]
@@ -451,15 +491,17 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendMouseWhee
     delta: jint,
     horizontal: jboolean,
 ) {
-    if let Some(rt) = runtime::global_runtime() {
-        let clamped = delta.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        if clamped != 0 {
-            rt.send_input_event(InputEvent::MouseWheel {
-                delta: clamped,
-                horizontal: horizontal != 0,
-            });
+    catch_unwind_void(|| {
+        if let Some(rt) = runtime::global_runtime() {
+            let clamped = delta.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            if clamped != 0 {
+                rt.send_input_event(InputEvent::MouseWheel {
+                    delta: clamped,
+                    horizontal: horizontal != 0,
+                });
+            }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -470,17 +512,19 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendKey(
     pressed: jboolean,
     modifiers: jint,
 ) {
-    if let (Some(rt), Ok(code), Ok(mods)) = (
-        runtime::global_runtime(),
-        u16::try_from(scancode),
-        u8::try_from(modifiers & 0xFF),
-    ) {
-        rt.send_input_event(InputEvent::Key {
-            scancode: code,
-            pressed: pressed != 0,
-            modifiers: mods,
-        });
-    }
+    catch_unwind_void(|| {
+        if let (Some(rt), Ok(code), Ok(mods)) = (
+            runtime::global_runtime(),
+            u16::try_from(scancode),
+            u8::try_from(modifiers & 0xFF),
+        ) {
+            rt.send_input_event(InputEvent::Key {
+                scancode: code,
+                pressed: pressed != 0,
+                modifiers: mods,
+            });
+        }
+    });
 }
 
 #[no_mangle]
@@ -489,9 +533,11 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pushClipboard
     _: JObject,
     text: JString,
 ) {
-    if let (Some(rt), Some(s)) = (runtime::global_runtime(), jstr_to_string(&mut env, &text)) {
-        rt.push_clipboard_local(s);
-    }
+    catch_unwind_void(|| {
+        if let (Some(rt), Some(s)) = (runtime::global_runtime(), jstr_to_string(&mut env, &text)) {
+            rt.push_clipboard_local(s);
+        }
+    });
 }
 
 #[no_mangle]
@@ -500,9 +546,11 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pushImeSilent
     _: JObject,
     text: JString,
 ) {
-    if let (Some(rt), Some(s)) = (runtime::global_runtime(), jstr_to_string(&mut env, &text)) {
-        rt.push_ime_silent(s);
-    }
+    catch_unwind_void(|| {
+        if let (Some(rt), Some(s)) = (runtime::global_runtime(), jstr_to_string(&mut env, &text)) {
+            rt.push_ime_silent(s);
+        }
+    });
 }
 
 #[no_mangle]
@@ -511,36 +559,38 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_toolCall(
     _: JObject,
     request_json: JString,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        throw_resolved_ui_error(&mut env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
-        return ptr::null_mut();
-    };
-    let Some(raw) = jstr_to_string(&mut env, &request_json) else {
-        throw_resolved_ui_error(
-            &mut env,
-            codes::VALIDATION_INVALID_INPUT,
-            Some("无效的工具请求".to_string()),
-        );
-        return ptr::null_mut();
-    };
-    let req: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => {
+    catch_unwind_jstring(&mut env, true, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            throw_resolved_ui_error(env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
+            return ptr::null_mut();
+        };
+        let Some(raw) = jstr_to_string(env, &request_json) else {
             throw_resolved_ui_error(
-                &mut env,
-                codes::VALIDATION_INVALID_JSON,
-                Some(format!("解析工具请求失败: {e}")),
+                env,
+                codes::VALIDATION_INVALID_INPUT,
+                Some("无效的工具请求".to_string()),
             );
             return ptr::null_mut();
+        };
+        let req: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                throw_resolved_ui_error(
+                    env,
+                    codes::VALIDATION_INVALID_JSON,
+                    Some(format!("解析工具请求失败: {e}")),
+                );
+                return ptr::null_mut();
+            }
+        };
+        match rt.tool_call(&req) {
+            Ok(val) => string_to_jstr(env, &val.to_string()),
+            Err(err) => {
+                throw_ui_error(env, "java/lang/IllegalStateException", &err);
+                ptr::null_mut()
+            }
         }
-    };
-    match rt.tool_call(&req) {
-        Ok(val) => string_to_jstr(&mut env, &val.to_string()),
-        Err(err) => {
-            throw_ui_error(&mut env, "java/lang/IllegalStateException", &err);
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -549,23 +599,25 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_terminalGetCa
     _: JObject,
     font_id: JString,
 ) -> jbyteArray {
-    let Some(runtime) = runtime::global_runtime() else {
-        throw_resolved_ui_error(&mut env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
-        return ptr::null_mut();
-    };
-    let Some(font_id) = jstr_to_string(&mut env, &font_id) else {
-        throw_resolved_ui_error(&mut env, codes::VALIDATION_INVALID_INPUT, None);
-        return ptr::null_mut();
-    };
-    match runtime.terminal_cached_font(&font_id) {
-        Ok(bytes) => env
-            .byte_array_from_slice(&bytes)
-            .map_or(ptr::null_mut(), |array| array.into_raw()),
-        Err(error) => {
-            throw_ui_error(&mut env, "java/lang/IllegalStateException", &error);
-            ptr::null_mut()
+    catch_unwind_jbytearray(&mut env, true, |env| {
+        let Some(runtime) = runtime::global_runtime() else {
+            throw_resolved_ui_error(env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
+            return ptr::null_mut();
+        };
+        let Some(font_id) = jstr_to_string(env, &font_id) else {
+            throw_resolved_ui_error(env, codes::VALIDATION_INVALID_INPUT, None);
+            return ptr::null_mut();
+        };
+        match runtime.terminal_cached_font(&font_id) {
+            Ok(bytes) => env
+                .byte_array_from_slice(&bytes)
+                .map_or(ptr::null_mut(), |array| array.into_raw()),
+            Err(error) => {
+                throw_ui_error(env, "java/lang/IllegalStateException", &error);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -575,9 +627,11 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setHostScreen
     width: jint,
     height: jint,
 ) {
-    if width > 0 && height > 0 {
-        host_android::set_host_screen_metrics(width as u32, height as u32);
-    }
+    catch_unwind_void(|| {
+        if width > 0 && height > 0 {
+            host_android::set_host_screen_metrics(width as u32, height as u32);
+        }
+    });
 }
 
 #[no_mangle]
@@ -586,26 +640,30 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_startHost(
     _: JObject,
     config_json: JString,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        throw_resolved_ui_error(&mut env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
-        return ptr::null_mut();
-    };
-    let raw = jstr_to_string(&mut env, &config_json).unwrap_or_else(|| "{}".to_string());
-    let req: runtime::StartHostRequest = serde_json::from_str(&raw).unwrap_or_default();
-    match rt.start_host(req) {
-        Ok(val) => string_to_jstr(&mut env, &val.to_string()),
-        Err(err) => {
-            throw_ui_error(&mut env, "java/lang/IllegalStateException", &err);
-            ptr::null_mut()
+    catch_unwind_jstring(&mut env, true, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            throw_resolved_ui_error(env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
+            return ptr::null_mut();
+        };
+        let raw = jstr_to_string(env, &config_json).unwrap_or_else(|| "{}".to_string());
+        let req: runtime::StartHostRequest = serde_json::from_str(&raw).unwrap_or_default();
+        match rt.start_host(req) {
+            Ok(val) => string_to_jstr(env, &val.to_string()),
+            Err(err) => {
+                throw_ui_error(env, "java/lang/IllegalStateException", &err);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_stopHost(_: JNIEnv, _: JObject) {
-    if let Some(rt) = runtime::global_runtime() {
-        rt.stop_host();
-    }
+    catch_unwind_void(|| {
+        if let Some(rt) = runtime::global_runtime() {
+            rt.stop_host();
+        }
+    });
 }
 
 #[no_mangle]
@@ -614,36 +672,38 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_hostCommand(
     _: JObject,
     command_json: JString,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        throw_resolved_ui_error(&mut env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
-        return ptr::null_mut();
-    };
-    let Some(raw) = jstr_to_string(&mut env, &command_json) else {
-        throw_resolved_ui_error(
-            &mut env,
-            codes::VALIDATION_INVALID_INPUT,
-            Some("无效被控端指令".to_string()),
-        );
-        return ptr::null_mut();
-    };
-    let cmd: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => {
+    catch_unwind_jstring(&mut env, true, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            throw_resolved_ui_error(env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
+            return ptr::null_mut();
+        };
+        let Some(raw) = jstr_to_string(env, &command_json) else {
             throw_resolved_ui_error(
-                &mut env,
-                codes::VALIDATION_INVALID_JSON,
-                Some(format!("解析被控端指令失败: {e}")),
+                env,
+                codes::VALIDATION_INVALID_INPUT,
+                Some("无效被控端指令".to_string()),
             );
             return ptr::null_mut();
+        };
+        let cmd: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                throw_resolved_ui_error(
+                    env,
+                    codes::VALIDATION_INVALID_JSON,
+                    Some(format!("解析被控端指令失败: {e}")),
+                );
+                return ptr::null_mut();
+            }
+        };
+        match rt.host_command(&cmd) {
+            Ok(val) => string_to_jstr(env, &val.to_string()),
+            Err(err) => {
+                throw_ui_error(env, "java/lang/IllegalStateException", &err);
+                ptr::null_mut()
+            }
         }
-    };
-    match rt.host_command(&cmd) {
-        Ok(val) => string_to_jstr(&mut env, &val.to_string()),
-        Err(err) => {
-            throw_ui_error(&mut env, "java/lang/IllegalStateException", &err);
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -651,13 +711,15 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pollHostEvent
     mut env: JNIEnv,
     _: JObject,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        return ptr::null_mut();
-    };
-    match rt.poll_host_events() {
-        Some(val) => string_to_jstr(&mut env, &val.to_string()),
-        None => ptr::null_mut(),
-    }
+    catch_unwind_jstring(&mut env, false, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            return ptr::null_mut();
+        };
+        match rt.poll_host_events() {
+            Some(val) => string_to_jstr(env, &val.to_string()),
+            None => ptr::null_mut(),
+        }
+    })
 }
 
 #[no_mangle]
@@ -667,17 +729,19 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pushHostEncod
     data: jni::objects::JByteArray,
     is_keyframe: jboolean,
 ) {
-    if data.is_null() {
-        return;
-    }
-    match env.convert_byte_array(&data) {
-        Ok(bytes) => host_android::push_host_encoded_frame(bytes, is_keyframe != 0),
-        Err(_) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
+    catch_unwind_void(|| {
+        if data.is_null() {
+            return;
+        }
+        match env.convert_byte_array(&data) {
+            Ok(bytes) => host_android::push_host_encoded_frame(bytes, is_keyframe != 0),
+            Err(_) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
             }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -688,21 +752,23 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pushHostEncod
     is_keyframe: jboolean,
     timestamp_delta_us: jlong,
 ) {
-    if data.is_null() {
-        return;
-    }
-    match env.convert_byte_array(&data) {
-        Ok(bytes) => host_android::push_host_encoded_frame_with_timestamp(
-            bytes,
-            is_keyframe != 0,
-            timestamp_delta_us,
-        ),
-        Err(_) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
+    catch_unwind_void(|| {
+        if data.is_null() {
+            return;
+        }
+        match env.convert_byte_array(&data) {
+            Ok(bytes) => host_android::push_host_encoded_frame_with_timestamp(
+                bytes,
+                is_keyframe != 0,
+                timestamp_delta_us,
+            ),
+            Err(_) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
             }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -711,40 +777,42 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setHostWallpa
     _: JObject,
     data: jni::objects::JByteArray,
 ) -> jboolean {
-    if data.is_null() {
-        return if platform_android::set_host_wallpaper_jpeg(None) {
-            jni::sys::JNI_TRUE
-        } else {
-            jni::sys::JNI_FALSE
-        };
-    }
-    let len = match env.get_array_length(&data) {
-        Ok(n) => n,
-        Err(_) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            return jni::sys::JNI_FALSE;
-        }
-    };
-    if !(4..=platform_android::MAX_WIRE_WALLPAPER_BYTES as i32).contains(&len) {
-        return jni::sys::JNI_FALSE;
-    }
-    match env.convert_byte_array(&data) {
-        Ok(bytes) => {
-            if platform_android::set_host_wallpaper_jpeg(Some(bytes)) {
+    catch_unwind_jboolean(|| {
+        if data.is_null() {
+            return if platform_android::set_host_wallpaper_jpeg(None) {
                 jni::sys::JNI_TRUE
             } else {
                 jni::sys::JNI_FALSE
+            };
+        }
+        let len = match env.get_array_length(&data) {
+            Ok(n) => n,
+            Err(_) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                return jni::sys::JNI_FALSE;
+            }
+        };
+        if !(4..=platform_android::MAX_WIRE_WALLPAPER_BYTES as i32).contains(&len) {
+            return jni::sys::JNI_FALSE;
+        }
+        match env.convert_byte_array(&data) {
+            Ok(bytes) => {
+                if platform_android::set_host_wallpaper_jpeg(Some(bytes)) {
+                    jni::sys::JNI_TRUE
+                } else {
+                    jni::sys::JNI_FALSE
+                }
+            }
+            Err(_) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                jni::sys::JNI_FALSE
             }
         }
-        Err(_) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            jni::sys::JNI_FALSE
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -753,44 +821,46 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setProxyConfi
     _: JObject,
     config_json: JString,
 ) -> jstring {
-    platform_android::cache_java_vm(&env);
-    let Some(raw) = jstr_to_string(&mut env, &config_json) else {
-        throw_resolved_ui_error(
-            &mut env,
-            codes::VALIDATION_INVALID_INPUT,
-            Some("无效代理配置".to_string()),
-        );
-        return ptr::null_mut();
-    };
-    let cfg: ProxyConfig = match serde_json::from_str(&raw) {
-        Ok(c) => c,
-        Err(e) => {
+    catch_unwind_jstring(&mut env, true, |env| {
+        platform_android::cache_java_vm(env);
+        let Some(raw) = jstr_to_string(env, &config_json) else {
             throw_resolved_ui_error(
-                &mut env,
-                codes::VALIDATION_INVALID_JSON,
-                Some(format!("解析代理配置失败: {e}")),
+                env,
+                codes::VALIDATION_INVALID_INPUT,
+                Some("无效代理配置".to_string()),
             );
             return ptr::null_mut();
+        };
+        let cfg: ProxyConfig = match serde_json::from_str(&raw) {
+            Ok(c) => c,
+            Err(e) => {
+                throw_resolved_ui_error(
+                    env,
+                    codes::VALIDATION_INVALID_JSON,
+                    Some(format!("解析代理配置失败: {e}")),
+                );
+                return ptr::null_mut();
+            }
+        };
+        if let Err(err) = cfg.validate() {
+            let ui_err = err.to_ui_error(ErrorPlatform::Android);
+            throw_ui_error(env, "java/lang/IllegalStateException", &ui_err);
+            return ptr::null_mut();
         }
-    };
-    if let Err(err) = cfg.validate() {
-        let ui_err = err.to_ui_error(ErrorPlatform::Android);
-        throw_ui_error(&mut env, "java/lang/IllegalStateException", &ui_err);
-        return ptr::null_mut();
-    }
-    let result = if let Some(rt) = runtime::global_runtime() {
-        rt.set_proxy_config(cfg)
-    } else {
-        rc_client_core::proxy::set_global_proxy_config(cfg);
-        Ok(json!({ "ok": true }))
-    };
-    match result {
-        Ok(val) => string_to_jstr(&mut env, &val.to_string()),
-        Err(err) => {
-            throw_ui_error(&mut env, "java/lang/IllegalStateException", &err);
-            ptr::null_mut()
+        let result = if let Some(rt) = runtime::global_runtime() {
+            rt.set_proxy_config(cfg)
+        } else {
+            rc_client_core::proxy::set_global_proxy_config(cfg);
+            Ok(json!({ "ok": true }))
+        };
+        match result {
+            Ok(val) => string_to_jstr(env, &val.to_string()),
+            Err(err) => {
+                throw_ui_error(env, "java/lang/IllegalStateException", &err);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -799,25 +869,27 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_requestWol(
     _: JObject,
     device_id: JString,
 ) -> jstring {
-    let Some(rt) = runtime::global_runtime() else {
-        throw_resolved_ui_error(&mut env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
-        return ptr::null_mut();
-    };
-    let Some(did) = jstr_to_string(&mut env, &device_id) else {
-        throw_resolved_ui_error(
-            &mut env,
-            codes::VALIDATION_INVALID_INPUT,
-            Some("无效目标设备码".to_string()),
-        );
-        return ptr::null_mut();
-    };
-    match rt.request_wol(&did) {
-        Ok(val) => string_to_jstr(&mut env, &val.to_string()),
-        Err(err) => {
-            throw_ui_error(&mut env, "java/lang/IllegalStateException", &err);
-            ptr::null_mut()
+    catch_unwind_jstring(&mut env, true, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            throw_resolved_ui_error(env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
+            return ptr::null_mut();
+        };
+        let Some(did) = jstr_to_string(env, &device_id) else {
+            throw_resolved_ui_error(
+                env,
+                codes::VALIDATION_INVALID_INPUT,
+                Some("无效目标设备码".to_string()),
+            );
+            return ptr::null_mut();
+        };
+        match rt.request_wol(&did) {
+            Ok(val) => string_to_jstr(env, &val.to_string()),
+            Err(err) => {
+                throw_ui_error(env, "java/lang/IllegalStateException", &err);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -826,13 +898,15 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setNetworkInt
     _: JObject,
     interfaces_json: JString,
 ) -> jboolean {
-    let Some(raw) = jstr_to_string(&mut env, &interfaces_json) else {
-        return jni::sys::JNI_FALSE;
-    };
-    match platform_android::set_network_interfaces_snapshot_json(&raw) {
-        Ok(_) => jni::sys::JNI_TRUE,
-        Err(_) => jni::sys::JNI_FALSE,
-    }
+    catch_unwind_jboolean(|| {
+        let Some(raw) = jstr_to_string(&mut env, &interfaces_json) else {
+            return jni::sys::JNI_FALSE;
+        };
+        match platform_android::set_network_interfaces_snapshot_json(&raw) {
+            Ok(_) => jni::sys::JNI_TRUE,
+            Err(_) => jni::sys::JNI_FALSE,
+        }
+    })
 }
 
 #[no_mangle]
@@ -840,7 +914,7 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_clearNetworkI
     _env: JNIEnv,
     _: JObject,
 ) {
-    platform_android::clear_network_interfaces_snapshot();
+    catch_unwind_void(platform_android::clear_network_interfaces_snapshot);
 }
 
 #[no_mangle]
@@ -849,17 +923,19 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_upsertExterna
     _: JObject,
     peer_json: JString,
 ) -> jboolean {
-    let Some(raw) = jstr_to_string(&mut env, &peer_json) else {
-        return jni::sys::JNI_FALSE;
-    };
-    let Some(rt) = runtime::global_runtime() else {
-        return jni::sys::JNI_FALSE;
-    };
-    if rt.upsert_external_lan_peer_json(&raw) {
-        jni::sys::JNI_TRUE
-    } else {
-        jni::sys::JNI_FALSE
-    }
+    catch_unwind_jboolean(|| {
+        let Some(raw) = jstr_to_string(&mut env, &peer_json) else {
+            return jni::sys::JNI_FALSE;
+        };
+        let Some(rt) = runtime::global_runtime() else {
+            return jni::sys::JNI_FALSE;
+        };
+        if rt.upsert_external_lan_peer_json(&raw) {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        }
+    })
 }
 
 #[no_mangle]
@@ -868,9 +944,11 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_removeExterna
     _: JObject,
     instance_id: jlong,
 ) {
-    if let Some(rt) = runtime::global_runtime() {
-        rt.remove_external_lan_peer(instance_id as u64);
-    }
+    catch_unwind_void(|| {
+        if let Some(rt) = runtime::global_runtime() {
+            rt.remove_external_lan_peer(instance_id as u64);
+        }
+    });
 }
 
 #[no_mangle]
@@ -878,10 +956,12 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_lanPeersJson(
     mut env: JNIEnv,
     _: JObject,
 ) -> jstring {
-    let payload = runtime::global_runtime()
-        .map(|rt| rt.lan_peers_json())
-        .unwrap_or_else(|| "[]".to_string());
-    string_to_jstr(&mut env, &payload)
+    catch_unwind_jstring_or_fallback(&mut env, "[]", |env| {
+        let payload = runtime::global_runtime()
+            .map(|rt| rt.lan_peers_json())
+            .unwrap_or_else(|| "[]".to_string());
+        string_to_jstr(env, &payload)
+    })
 }
 
 #[no_mangle]
@@ -890,10 +970,12 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_lookupLanAddr
     _: JObject,
     device_id: JString,
 ) -> jstring {
-    let payload = jstr_to_string(&mut env, &device_id)
-        .and_then(|did| runtime::global_runtime().map(|rt| rt.lookup_lan_addrs_json(&did)))
-        .unwrap_or_else(|| "[]".to_string());
-    string_to_jstr(&mut env, &payload)
+    catch_unwind_jstring_or_fallback(&mut env, "[]", |env| {
+        let payload = jstr_to_string(env, &device_id)
+            .and_then(|did| runtime::global_runtime().map(|rt| rt.lookup_lan_addrs_json(&did)))
+            .unwrap_or_else(|| "[]".to_string());
+        string_to_jstr(env, &payload)
+    })
 }
 
 #[cfg(test)]
