@@ -102,3 +102,46 @@ fn ffi_guard_catches_panics_for_primitive_and_void_jni_entries() {
         "[redacted sensitive panic payload]"
     );
 }
+
+#[test]
+fn apply_jni_debug_log_dir_input_validates_null_blank_nul_and_valid_paths() {
+    let _global = runtime::GLOBAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            runtime::set_explicit_debug_log_dir(None);
+        }
+    }
+    let _reset = ResetGuard;
+
+    runtime::set_explicit_debug_log_dir(None);
+    let default_dir = rc_client_core::debug_log::debug_log_dir();
+
+    assert!(apply_jni_debug_log_dir_input(Some("  /tmp/rc-jni-logs  ")));
+    assert_eq!(
+        rc_client_core::debug_log::debug_log_dir(),
+        PathBuf::from("/tmp/rc-jni-logs")
+    );
+
+    // Embedded NUL must be rejected without modifying the active override.
+    assert!(!apply_jni_debug_log_dir_input(Some("/tmp/bad\0path")));
+    assert_eq!(
+        rc_client_core::debug_log::debug_log_dir(),
+        PathBuf::from("/tmp/rc-jni-logs")
+    );
+
+    // Blank string clears the explicit override back to default.
+    assert!(apply_jni_debug_log_dir_input(Some("   \t\n")));
+    assert_eq!(rc_client_core::debug_log::debug_log_dir(), default_dir);
+
+    // Re-set then clear with None (Java null).
+    assert!(apply_jni_debug_log_dir_input(Some("/tmp/rc-jni-logs-2")));
+    assert_eq!(
+        rc_client_core::debug_log::debug_log_dir(),
+        PathBuf::from("/tmp/rc-jni-logs-2")
+    );
+    assert!(apply_jni_debug_log_dir_input(None));
+    assert_eq!(rc_client_core::debug_log::debug_log_dir(), default_dir);
+}

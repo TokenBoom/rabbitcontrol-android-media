@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -135,9 +135,74 @@ pub struct AndroidRuntime {
 }
 
 static RUNTIME: OnceLock<Arc<AndroidRuntime>> = OnceLock::new();
+/// Serializes `init_runtime` cold-start and re-entrant updates so `CertManager::load_or_init`,
+/// `ENV_CONFIG_DIR`, `CODEC_CANDIDATES`, `DEBUG_LOG_DIR_EXPLICIT`, and `RUNTIME.set` never race.
+/// Lock order: `INIT_LOCK` -> (`CODEC_CANDIDATES` | `DEBUG_LOG_DIR_EXPLICIT` -> `DEBUG_LOG_DIR_OVERRIDE` | `rt.device_name`).
+/// Never acquire `INIT_LOCK` from media hot paths or while holding any runtime/signal/host/lan/session lock.
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+/// Leaf lock protecting the explicit debug-log directory flag and its sync into `core::debug_log`.
+/// Never nest `RUNTIME`, `signal`, `host`, `lan`, or `session` locks inside this lock.
+static DEBUG_LOG_DIR_EXPLICIT: Mutex<bool> = Mutex::new(false);
+
+#[cfg(test)]
+pub(crate) static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn global_runtime() -> Option<Arc<AndroidRuntime>> {
     RUNTIME.get().cloned()
+}
+
+fn is_blank_or_nul_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path.as_os_str().as_bytes().contains(&0) {
+            return true;
+        }
+    }
+    path.to_str()
+        .is_some_and(|s| s.trim().is_empty() || s.contains('\0'))
+}
+
+pub(crate) fn normalize_path_preserving_non_utf8(path: &Path) -> Option<PathBuf> {
+    if is_blank_or_nul_path(path) {
+        return None;
+    }
+    match path.to_str() {
+        Some(s) => Some(PathBuf::from(s.trim())),
+        None => Some(path.to_path_buf()),
+    }
+}
+
+pub(crate) fn resolve_runtime_debug_log_dir(
+    files_dir: &Path,
+    explicit_already_set: bool,
+) -> Option<PathBuf> {
+    if explicit_already_set {
+        return None;
+    }
+    normalize_path_preserving_non_utf8(files_dir).map(|p| p.join("logs"))
+}
+
+pub(crate) fn apply_runtime_debug_log_dir(files_dir: &Path) {
+    let explicit = DEBUG_LOG_DIR_EXPLICIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(dir) = resolve_runtime_debug_log_dir(files_dir, *explicit) {
+        rc_client_core::debug_log::set_debug_log_dir_override(Some(dir));
+    }
+}
+
+pub(crate) fn set_explicit_debug_log_dir(dir: Option<PathBuf>) {
+    let normalized = dir.and_then(|p| normalize_path_preserving_non_utf8(&p));
+    let mut explicit = DEBUG_LOG_DIR_EXPLICIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let is_set = normalized.is_some();
+    rc_client_core::debug_log::set_debug_log_dir_override(normalized);
+    *explicit = is_set;
 }
 
 fn resolve_device_key(provided: Option<&str>, fallback_pubkey: &str) -> String {
@@ -155,12 +220,15 @@ fn resolve_device_key(provided: Option<&str>, fallback_pubkey: &str) -> String {
     fallback_pubkey.to_string()
 }
 
-fn configure_rc_config_dir(files_dir: &std::path::Path) {
-    let _ = std::fs::create_dir_all(files_dir);
+fn configure_rc_config_dir(files_dir: &Path) {
+    let Some(clean_dir) = normalize_path_preserving_non_utf8(files_dir) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&clean_dir);
     let already_set =
         std::env::var_os(ENV_CONFIG_DIR).is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     if !already_set {
-        std::env::set_var(ENV_CONFIG_DIR, files_dir);
+        std::env::set_var(ENV_CONFIG_DIR, &clean_dir);
     }
 }
 
@@ -168,7 +236,7 @@ fn configure_rc_config_dir(files_dir: &std::path::Path) {
 /// `hardware-caps-cache.json` under `files_dir` and warms `rc_client_core::codec_selector`'s
 /// process store before any session connects so cold-start sessions immediately see accurate
 /// hardware capabilities on both host and controller sides.
-fn warm_hardware_caps_cache(files_dir: &std::path::Path) {
+fn warm_hardware_caps_cache(files_dir: &Path) {
     configure_rc_config_dir(files_dir);
     let enc = rc_pipeline::platform_encode_capabilities();
     let dec = rc_pipeline::platform_decode_capabilities();
@@ -188,24 +256,22 @@ fn warm_hardware_caps_cache(files_dir: &std::path::Path) {
     }
 }
 
-pub fn init_runtime(
+pub(super) fn build_android_runtime(
     files_dir: PathBuf,
     device_name: String,
     stable_device_key: Option<String>,
     codecs: Vec<CodecCandidate>,
 ) -> Result<Arc<AndroidRuntime>, UiError> {
-    register_android_hooks();
-    if !codecs.is_empty() || RUNTIME.get().is_none() {
-        set_codec_candidates(codecs);
-    }
-    warm_hardware_caps_cache(&files_dir);
-
-    if let Some(rt) = RUNTIME.get() {
-        *rt.device_name.lock().unwrap_or_else(|e| e.into_inner()) = device_name;
-        return Ok(Arc::clone(rt));
-    }
-
-    let certs_dir = files_dir.join("certs");
+    let clean_files_dir = normalize_path_preserving_non_utf8(&files_dir).ok_or_else(|| {
+        resolve_ui_error(
+            codes::VALIDATION_INVALID_INPUT,
+            ErrorPlatform::Android,
+            &[],
+            None,
+            Some("无效的 filesDir".to_string()),
+        )
+    })?;
+    let certs_dir = clean_files_dir.join("certs");
     let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir).map_err(|detail| {
         resolve_ui_error(
             codes::PKI_ERROR,
@@ -215,9 +281,14 @@ pub fn init_runtime(
             Some(detail),
         )
     })?);
+
+    set_codec_candidates(codecs);
+    warm_hardware_caps_cache(&clean_files_dir);
+    apply_runtime_debug_log_dir(&clean_files_dir);
+
     let device_key =
         resolve_device_key(stable_device_key.as_deref(), &cert_mgr.device_pubkey_hex());
-    let auth_path = files_dir.join("auth.json");
+    let auth_path = clean_files_dir.join("auth.json");
     let auth = AuthSessionManager::new(
         ServerConfig::default(),
         auth_path.clone(),
@@ -229,7 +300,7 @@ pub fn init_runtime(
         .unwrap_or(1);
     let lan = LanDiscoveryHandle::spawn(instance_id, device_name.clone());
 
-    let rt = Arc::new(AndroidRuntime {
+    Ok(Arc::new(AndroidRuntime {
         device_name: Mutex::new(device_name),
         device_key,
         auth_path,
@@ -250,8 +321,37 @@ pub fn init_runtime(
         host_allow_remote_assist: AtomicBool::new(false),
         host_allow_assist_file_transfer: AtomicBool::new(true),
         upnp_enabled: AtomicBool::new(false),
-    });
+    }))
+}
 
+pub fn init_runtime(
+    files_dir: PathBuf,
+    device_name: String,
+    stable_device_key: Option<String>,
+    codecs: Vec<CodecCandidate>,
+) -> Result<Arc<AndroidRuntime>, UiError> {
+    let clean_files_dir = normalize_path_preserving_non_utf8(&files_dir).ok_or_else(|| {
+        resolve_ui_error(
+            codes::VALIDATION_INVALID_INPUT,
+            ErrorPlatform::Android,
+            &[],
+            None,
+            Some("无效的 filesDir".to_string()),
+        )
+    })?;
+    register_android_hooks();
+    let _init_guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rt) = RUNTIME.get() {
+        if !codecs.is_empty() {
+            set_codec_candidates(codecs);
+        }
+        warm_hardware_caps_cache(&clean_files_dir);
+        apply_runtime_debug_log_dir(&clean_files_dir);
+        *rt.device_name.lock().unwrap_or_else(|e| e.into_inner()) = device_name;
+        return Ok(Arc::clone(rt));
+    }
+
+    let rt = build_android_runtime(clean_files_dir, device_name, stable_device_key, codecs)?;
     let _ = RUNTIME.set(Arc::clone(&rt));
     Ok(RUNTIME.get().cloned().unwrap_or(rt))
 }
@@ -295,6 +395,8 @@ fn resolve_initial_stream_params(
 mod host;
 mod session;
 pub use session::decode_mouse_button;
+#[cfg(test)]
+mod debug_log_tests;
 #[cfg(test)]
 mod tests;
 

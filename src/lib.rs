@@ -978,6 +978,88 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_lookupLanAddr
     })
 }
 
+pub(crate) fn apply_jni_debug_log_dir_input(raw: Option<&str>) -> bool {
+    match raw {
+        None => {
+            runtime::set_explicit_debug_log_dir(None);
+            true
+        }
+        Some(s) => {
+            if s.contains('\0') {
+                return false;
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                runtime::set_explicit_debug_log_dir(None);
+            } else {
+                runtime::set_explicit_debug_log_dir(Some(PathBuf::from(trimmed)));
+            }
+            true
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setDebugLogEnabled(
+    _: JNIEnv,
+    _: JObject,
+    enabled: jboolean,
+) {
+    catch_unwind_void(|| {
+        rc_client_core::debug_log::set_debug_log_enabled(enabled != 0);
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_isDebugLogEnabled(
+    _: JNIEnv,
+    _: JObject,
+) -> jboolean {
+    catch_unwind_jboolean(|| {
+        if rc_client_core::debug_log::is_debug_log_enabled() {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_debugLogDir(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jstring {
+    catch_unwind_jstring_or_fallback(&mut env, "", |env| {
+        let dir = rc_client_core::debug_log::debug_log_dir();
+        string_to_jstr(env, &dir.to_string_lossy())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setDebugLogDir(
+    mut env: JNIEnv,
+    _: JObject,
+    dir: JString,
+) -> jboolean {
+    catch_unwind_jboolean(|| {
+        if dir.is_null() {
+            return if apply_jni_debug_log_dir_input(None) {
+                jni::sys::JNI_TRUE
+            } else {
+                jni::sys::JNI_FALSE
+            };
+        }
+        let Some(raw) = jstr_to_string(&mut env, &dir) else {
+            return jni::sys::JNI_FALSE;
+        };
+        if apply_jni_debug_log_dir_input(Some(&raw)) {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        }
+    })
+}
+
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;

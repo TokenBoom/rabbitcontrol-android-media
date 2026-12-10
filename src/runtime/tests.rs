@@ -3,8 +3,6 @@ use super::*;
 use rc_client_core::auth_client::load_auth_session;
 use rc_client_core::host_bridge::UiHostConfig;
 
-static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
-
 #[test]
 fn resolve_device_key_prefers_valid_override_and_falls_back_on_invalid() {
     let fallback = "fallback_pubkey_hex";
@@ -29,8 +27,22 @@ fn resolve_device_key_prefers_valid_override_and_falls_back_on_invalid() {
 fn close_active_session_only_preserves_epoch() {
     let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _media_guard = crate::ndk_media::media_test_lock();
-    let prev_cands = crate::ndk_media::get_codec_candidates();
-    let prev_cfg_dir = std::env::var_os(ENV_CONFIG_DIR);
+    struct Cleanup {
+        prev_cfg_dir: Option<std::ffi::OsString>,
+        prev_cands: Vec<CodecCandidate>,
+        temp_dir: PathBuf,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            set_explicit_debug_log_dir(None);
+            match &self.prev_cfg_dir {
+                Some(v) => std::env::set_var(ENV_CONFIG_DIR, v),
+                None => std::env::remove_var(ENV_CONFIG_DIR),
+            }
+            set_codec_candidates(std::mem::take(&mut self.prev_cands));
+            let _ = std::fs::remove_dir_all(&self.temp_dir);
+        }
+    }
     let temp_dir = std::env::temp_dir().join(format!(
         "rc-runtime-epoch-test-{}",
         SystemTime::now()
@@ -39,6 +51,11 @@ fn close_active_session_only_preserves_epoch() {
             .unwrap_or(0)
     ));
     let _ = std::fs::create_dir_all(&temp_dir);
+    let _cleanup = Cleanup {
+        prev_cfg_dir: std::env::var_os(ENV_CONFIG_DIR),
+        prev_cands: crate::ndk_media::get_codec_candidates(),
+        temp_dir: temp_dir.clone(),
+    };
     let rt = init_runtime(
         temp_dir.clone(),
         "test-android".to_string(),
@@ -52,12 +69,6 @@ fn close_active_session_only_preserves_epoch() {
 
     rt.disconnect_session(false);
     assert_eq!(rt.session_epoch.load(Ordering::Acquire), my_epoch + 1);
-    match prev_cfg_dir {
-        Some(v) => std::env::set_var(ENV_CONFIG_DIR, v),
-        None => std::env::remove_var(ENV_CONFIG_DIR),
-    }
-    set_codec_candidates(prev_cands);
-    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
