@@ -16,8 +16,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_TERM_COLOR: always
 
 jobs:
   check:
@@ -38,6 +43,11 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-media-ci
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -45,10 +55,14 @@ jobs:
       - name: Run Clippy
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Run Rust unit tests
-        run: cargo test --locked
+      - name: Run Rust unit & doc tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo nextest run --locked --retries 1 --no-fail-fast
+          cargo test --doc --locked
 
       - name: Check build-core-manifest.sh syntax
         run: bash -n scripts/build-core-manifest.sh

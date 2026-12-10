@@ -37,6 +37,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.client_payload.tag || github.event.client_payload.core_ref || github.event.client_payload.version || inputs.release_tag || inputs.core_tag || github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
@@ -387,6 +391,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-media-release
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --version 4.1.2 --locked
