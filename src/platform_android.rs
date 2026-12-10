@@ -488,10 +488,61 @@ fn pushed_net_ifaces() -> &'static RwLock<Option<Vec<RawNetworkInterface>>> {
     PUSHED_NET_IFACES.get_or_init(|| RwLock::new(None))
 }
 
+fn merge_optional_ula_ipv6s_into_json(json: &str) -> std::result::Result<String, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid network interfaces json: {e}"))?;
+    let Some(items) = value.as_array_mut() else {
+        return Ok(json.to_string());
+    };
+    let mut mutated = false;
+    for item in items {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let mut extracted: Vec<serde_json::Value> = Vec::new();
+        for key in ["ulaIpv6s", "ula_ipv6s"] {
+            if let Some(arr) = obj.get(key).and_then(serde_json::Value::as_array) {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        extracted.push(serde_json::Value::String(s.to_string()));
+                    }
+                }
+            }
+        }
+        if extracted.is_empty() {
+            continue;
+        }
+        match obj.get_mut("globalIpv6s") {
+            Some(serde_json::Value::Array(arr)) => {
+                arr.extend(extracted);
+                mutated = true;
+            }
+            Some(slot @ serde_json::Value::Null) => {
+                *slot = serde_json::Value::Array(extracted);
+                mutated = true;
+            }
+            None => {
+                obj.insert(
+                    "globalIpv6s".to_string(),
+                    serde_json::Value::Array(extracted),
+                );
+                mutated = true;
+            }
+            // Leave non-array, non-null `globalIpv6s` intact so core rejects invalid JSON schema.
+            Some(_) => {}
+        }
+    }
+    if !mutated {
+        return Ok(json.to_string());
+    }
+    serde_json::to_string(&value).map_err(|e| format!("invalid network interfaces json: {e}"))
+}
+
 pub fn parse_network_interfaces_json(
     json: &str,
 ) -> std::result::Result<Vec<RawNetworkInterface>, String> {
-    parse_raw_interfaces_json(json)
+    let normalized = merge_optional_ula_ipv6s_into_json(json)?;
+    parse_raw_interfaces_json(&normalized)
 }
 
 pub fn register_android_interface_discoverer() -> bool {
@@ -802,6 +853,17 @@ mod tests {
     #[test]
     fn android_network_interfaces_snapshot_json_roundtrip() {
         use rc_client_core::net_iface::InterfaceKind;
+        let _global = crate::runtime::GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearIfacesGuard;
+        impl Drop for ClearIfacesGuard {
+            fn drop(&mut self) {
+                clear_network_interfaces_snapshot();
+            }
+        }
+        let _clear = ClearIfacesGuard;
+
         let payload = r#"[
             {"name":"wlan0","index":15,"ipv4s":["/192.168.50.77/24"],"globalIpv6s":null,"kindHint":"physical"},
             {"name":"tun0","index":22,"ipv4s":["100.64.0.9"],"globalIpv6s":["/240e:1234::77"],"kindHint":"overlay_vpn"},

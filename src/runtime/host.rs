@@ -1,11 +1,10 @@
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rc_client_core::auth_client::AuthHttpClient;
 use rc_client_core::cert_manager::RcOwnerTicketVerifier;
 use rc_client_core::host_bridge::{
-    generate_temp_code, HostHandle, UiHostConfig, DEFAULT_HOST_PORT,
+    default_host_listen_addr, format_display_addr, generate_temp_code, HostHandle, UiHostConfig,
 };
 use rc_client_core::ui_error::{
     classify_host_error, codes, resolve_ui_error, ErrorPlatform, UiError,
@@ -122,7 +121,7 @@ impl AndroidRuntime {
             };
 
         let ui_cfg = UiHostConfig {
-            listen_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_HOST_PORT)),
+            listen_addr: default_host_listen_addr(),
             password: password.clone(),
             prefer_hardware: true,
             require_approval,
@@ -144,6 +143,7 @@ impl AndroidRuntime {
             .map_err(|msg| classify_host_error(&msg, ErrorPlatform::Android))?;
         let listen_socket = handle.listen_addr();
         let listen_addr = listen_socket.to_string();
+        let display_addr = format_display_addr(listen_socket);
         self.sync_lan_device_id(self.current_device_id());
         // Atomically install the new host handle & synchronize LAN advertising under `self.host`,
         // then stop/drop any superseded handle outside ALL locks to prevent 3s lock stalls.
@@ -175,6 +175,7 @@ impl AndroidRuntime {
         Ok(json!({
             "started": true,
             "listenAddr": listen_addr,
+            "displayAddr": display_addr,
             "password": password,
             "allowRemoteAssist": req.allow_remote_assist,
             "allowAssistFileTransfer": req.allow_assist_file_transfer,

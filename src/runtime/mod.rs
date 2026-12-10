@@ -4,7 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -21,7 +21,7 @@ use rc_client_core::codec_selector::{
 use rc_client_core::config_paths::{acquire_file_lock, ENV_CONFIG_DIR};
 use rc_client_core::host_bridge::HostHandle;
 use rc_client_core::lan_discovery::{
-    discover_local_lan_ipv4s, ExternalLanPeer, LanDiscoveryHandle,
+    detect_local_interface_ips_for_targets, ExternalLanPeer, LanDiscoveryHandle,
 };
 use rc_client_core::proxy::{set_global_proxy_config, ProxyConfig};
 use rc_client_core::server_config::{ServerConfig, ServerConnectionState, ServerStatusSnapshot};
@@ -392,11 +392,128 @@ fn resolve_initial_stream_params(
     )
 }
 
+fn parse_ipv6_with_optional_zone(raw: &str) -> Option<Ipv6Addr> {
+    if raw.is_empty() || raw != raw.trim() {
+        return None;
+    }
+    if let Some((addr_part, zone)) = raw.split_once('%') {
+        if addr_part.is_empty()
+            || addr_part != addr_part.trim()
+            || zone.is_empty()
+            || !zone
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'%' | b'[' | b']' | b':' | b'/'))
+        {
+            return None;
+        }
+        addr_part.parse::<Ipv6Addr>().ok()
+    } else {
+        raw.parse::<Ipv6Addr>().ok()
+    }
+}
+
+fn canonical_sock_str(ip: IpAddr, port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let canon = match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6.to_canonical(),
+    };
+    Some(SocketAddr::new(canon, port).to_string())
+}
+
+/// Normalizes an externally injected LAN endpoint (`ip:port`, `[ipv6]:port`, `[ipv6%zone]:port`,
+/// optional Java leading `/`, or bare/bracketed IP paired with `fallback_port`) into a canonical
+/// `SocketAddr` string suitable for `ExternalLanPeer`.
+pub(crate) fn normalize_external_lan_addr(raw: &str, fallback_port: Option<u16>) -> Option<String> {
+    let trimmed = raw.trim();
+    let s = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    if s.is_empty() {
+        return None;
+    }
+
+    // Path A: standard `SocketAddr` (`192.168.1.30:9901`, `[240e::1]:9901`, `[fd00::1]:9901`).
+    // Explicit port 0 returns `None` immediately and never falls back to `fallback_port`.
+    if let Ok(sock) = s.parse::<SocketAddr>() {
+        return canonical_sock_str(sock.ip(), sock.port());
+    }
+
+    // Path B: bracketed IPv6 with optional `%zone` and explicit `:port` (`[fd00::1%wlan0]:9901`).
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host_part, port_str)) = rest.rsplit_once("]:") {
+            let v6 = parse_ipv6_with_optional_zone(host_part)?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = port_str.parse().ok()?;
+            return canonical_sock_str(IpAddr::V6(v6), port);
+        }
+    }
+
+    // Path C: bare IP or bracketed IPv6 without port, paired with a validated `fallback_port`.
+    let port = fallback_port.filter(|&p| p > 0)?;
+    if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        if inner.contains('[') || inner.contains(']') {
+            return None;
+        }
+        let v6 = parse_ipv6_with_optional_zone(inner)?;
+        return canonical_sock_str(IpAddr::V6(v6), port);
+    }
+    if s.contains('[') || s.contains(']') {
+        return None;
+    }
+    if s.contains(':') {
+        let v6 = parse_ipv6_with_optional_zone(s)?;
+        canonical_sock_str(IpAddr::V6(v6), port)
+    } else {
+        let v4 = s.parse::<Ipv4Addr>().ok()?;
+        canonical_sock_str(IpAddr::V4(v4), port)
+    }
+}
+
+fn parse_optional_lan_port(val: Option<&Value>) -> Option<u16> {
+    let v = val?;
+    if let Some(u) = v.as_u64() {
+        return (1..=u64::from(u16::MAX)).contains(&u).then_some(u as u16);
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return trimmed.parse::<u16>().ok().filter(|&p| p > 0);
+        }
+    }
+    None
+}
+
+/// Collects deduplicated dual-stack local LAN candidate IPs (IPv4 -> GUA IPv6 -> ULA IPv6)
+/// for initial signaling registration, using the Android-registered interface discoverer.
+pub(crate) fn collect_signal_lan_addrs(preferred: &[SocketAddr]) -> Vec<String> {
+    let ips = detect_local_interface_ips_for_targets(preferred);
+    let mut out =
+        Vec::with_capacity(ips.ipv4s.len() + ips.global_ipv6s.len() + ips.ula_ipv6s.len());
+    for ip in ips
+        .ipv4s
+        .into_iter()
+        .map(IpAddr::V4)
+        .chain(ips.global_ipv6s.into_iter().map(IpAddr::V6))
+        .chain(ips.ula_ipv6s.into_iter().map(IpAddr::V6))
+    {
+        let formatted = ip.to_string();
+        if !out.contains(&formatted) {
+            out.push(formatted);
+        }
+    }
+    out
+}
+
 mod host;
 mod session;
 pub use session::decode_mouse_button;
 #[cfg(test)]
 mod debug_log_tests;
+#[cfg(test)]
+mod ipv6_tests;
 #[cfg(test)]
 mod tests;
 
@@ -489,17 +606,29 @@ impl AndroidRuntime {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let addr = obj.get("addr").and_then(Value::as_str).map(str::to_string);
-        let addrs: Vec<String> = obj
+        let raw_addr = obj.get("addr").and_then(Value::as_str);
+        let raw_addrs: Vec<&str> = obj
             .get("addrs")
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
+        let explicit_port = parse_optional_lan_port(obj.get("port"));
+        let fallback_port = explicit_port.or_else(|| {
+            raw_addr
+                .into_iter()
+                .chain(raw_addrs.iter().copied())
+                .find_map(|raw| {
+                    normalize_external_lan_addr(raw, None)
+                        .and_then(|s| s.parse::<SocketAddr>().ok())
+                        .map(|sock| sock.port())
+                        .filter(|&p| p > 0)
+                })
+        });
+        let addr = raw_addr.and_then(|raw| normalize_external_lan_addr(raw, fallback_port));
+        let addrs: Vec<String> = raw_addrs
+            .into_iter()
+            .filter_map(|raw| normalize_external_lan_addr(raw, fallback_port))
+            .collect();
         let requires_password = obj
             .get("requires_password")
             .or_else(|| obj.get("requiresPassword"))
@@ -638,10 +767,7 @@ impl AndroidRuntime {
                     .and_then(|s| s.parse::<SocketAddr>().ok())
                     .into_iter()
                     .collect();
-                let lan_addrs: Vec<String> = discover_local_lan_ipv4s(&preferred)
-                    .into_iter()
-                    .map(|ip| ip.to_string())
-                    .collect();
+                let lan_addrs = collect_signal_lan_addrs(&preferred);
 
                 // Clone an Arc-backed token provider that queries the singleton runtime.
                 let token_provider: TokenProvider = Arc::new(|| {
