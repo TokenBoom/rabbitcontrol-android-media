@@ -183,6 +183,59 @@ impl PlatformMediaProvider for AndroidMediaProvider {
                 cfg.codec.as_str()
             )));
         }
+        #[cfg(target_os = "android")]
+        if crate::host_encoder::surface::is_native_host_encoder_enabled() {
+            match crate::host_encoder::ndk::AndroidNdkHostEncoder::open(cfg) {
+                Ok(enc) => return Ok((Box::new(enc), "mediacodec-ndk-enc")),
+                Err(err) => {
+                    // HEVC NDK failure returns Err immediately so `host_bridge` switches to
+                    // H.264 NDK in milliseconds instead of waiting for CODEC_MISMATCH_GRACE.
+                    if cfg.codec != rc_encode::Codec::H264 {
+                        return Err(err);
+                    }
+                    // For H.264 on severely broken ROMs where every NDK tier fails, fall back
+                    // smoothly to Kotlin passthrough instead of letting `pipeline_factory`
+                    // degrade to a fake color-bar test pattern.
+                    if rc_client_core::debug_log::is_debug_log_enabled() {
+                        rc_client_core::debug_log::log_host_event(&format!(
+                            "ndk_host_enc h264 open failed, falling back to kotlin passthrough: {err}"
+                        ));
+                    }
+                    let even_w =
+                        crate::host_encoder::config::align_even_dimension(cfg.resolution.width);
+                    let even_h =
+                        crate::host_encoder::config::align_even_dimension(cfg.resolution.height);
+                    crate::host_encoder::surface::record_host_encoder_started(
+                        "kotlin_passthrough_fallback",
+                        cfg.codec.as_str(),
+                        "mediacodec-enc",
+                        "kotlin",
+                        even_w,
+                        even_h,
+                        cfg.fps.clamp(10, 120),
+                        0,
+                        cfg.bitrate_bps,
+                    );
+                    return Ok((
+                        Box::new(AndroidPassthroughEncoder::new(cfg.codec)),
+                        "mediacodec-enc",
+                    ));
+                }
+            }
+        }
+        let even_w = crate::host_encoder::config::align_even_dimension(cfg.resolution.width);
+        let even_h = crate::host_encoder::config::align_even_dimension(cfg.resolution.height);
+        crate::host_encoder::surface::record_host_encoder_started(
+            "kotlin_passthrough",
+            cfg.codec.as_str(),
+            "mediacodec-enc",
+            "kotlin",
+            even_w,
+            even_h,
+            cfg.fps.clamp(10, 120),
+            0,
+            cfg.bitrate_bps,
+        );
         Ok((
             Box::new(AndroidPassthroughEncoder::new(cfg.codec)),
             "mediacodec-enc",
@@ -628,6 +681,8 @@ mod tests {
                 max_width: 4096,
                 max_height: 2176,
                 encoder: false,
+                supports_vbr: true,
+                supports_cbr: true,
             },
             CodecCandidate {
                 codec: "hevc".to_string(),
@@ -637,6 +692,8 @@ mod tests {
                 max_width: 4096,
                 max_height: 2176,
                 encoder: false,
+                supports_vbr: true,
+                supports_cbr: true,
             },
             CodecCandidate {
                 codec: "h264".to_string(),
@@ -646,6 +703,8 @@ mod tests {
                 max_width: 4096,
                 max_height: 2176,
                 encoder: false,
+                supports_vbr: true,
+                supports_cbr: true,
             },
         ]);
 
@@ -698,6 +757,8 @@ mod tests {
             max_width: 3840,
             max_height: 2160,
             encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
         }]);
         let provider = AndroidMediaProvider;
         assert!(!provider.supports_hevc());
@@ -714,6 +775,8 @@ mod tests {
                 max_width: 3840,
                 max_height: 2160,
                 encoder: true,
+                supports_vbr: true,
+                supports_cbr: true,
             },
             CodecCandidate {
                 codec: "hevc".to_string(),
@@ -723,6 +786,8 @@ mod tests {
                 max_width: 4096,
                 max_height: 2176,
                 encoder: true,
+                supports_vbr: true,
+                supports_cbr: true,
             },
             CodecCandidate {
                 codec: "h264".to_string(),
@@ -732,6 +797,8 @@ mod tests {
                 max_width: 3840,
                 max_height: 2160,
                 encoder: true,
+                supports_vbr: true,
+                supports_cbr: true,
             },
         ]);
         assert!(provider.supports_hevc());

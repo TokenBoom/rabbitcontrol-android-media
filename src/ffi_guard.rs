@@ -8,7 +8,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
 use jni::objects::JString;
-use jni::sys::{jboolean, jbyteArray, jint, jstring, JNI_FALSE};
+use jni::sys::{jboolean, jbyteArray, jint, jobject, jstring, JNI_FALSE};
 use jni::JNIEnv;
 use rc_client_core::ui_error::codes;
 
@@ -143,6 +143,24 @@ pub(crate) fn catch_unwind_jbytearray(
         Ok(res) => res,
         Err(payload) => {
             log_panic_payload_safe("jbyteArray", payload);
+            if throw_on_panic {
+                throw_panic_ui_error_safe(env);
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+/// 保护返回 `jobject`（如 `android.view.Surface`）的 JNI 入口；捕获任何 panic 并按需抛出结构化 `UiError`，返回 `null`。
+pub(crate) fn catch_unwind_jobject(
+    env: &mut JNIEnv,
+    throw_on_panic: bool,
+    f: impl FnOnce(&mut JNIEnv) -> jobject,
+) -> jobject {
+    match catch_unwind(AssertUnwindSafe(|| f(env))) {
+        Ok(res) => res,
+        Err(payload) => {
+            log_panic_payload_safe("jobject", payload);
             if throw_on_panic {
                 throw_panic_ui_error_safe(env);
             }

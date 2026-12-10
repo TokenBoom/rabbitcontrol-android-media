@@ -10,6 +10,8 @@ fn sample_candidates() -> Vec<CodecCandidate> {
             max_width: 4096,
             max_height: 4096,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -19,6 +21,8 @@ fn sample_candidates() -> Vec<CodecCandidate> {
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -28,6 +32,8 @@ fn sample_candidates() -> Vec<CodecCandidate> {
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -37,6 +43,8 @@ fn sample_candidates() -> Vec<CodecCandidate> {
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
     ]
 }
@@ -94,6 +102,8 @@ fn probed_decode_capabilities_respects_software_only_mode() {
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -103,6 +113,8 @@ fn probed_decode_capabilities_respects_software_only_mode() {
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -112,6 +124,8 @@ fn probed_decode_capabilities_respects_software_only_mode() {
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -121,6 +135,8 @@ fn probed_decode_capabilities_respects_software_only_mode() {
             max_width: 1920,
             max_height: 1080,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
     ]);
 
@@ -140,6 +156,8 @@ fn probed_decode_capabilities_respects_software_only_mode() {
         max_width: 4096,
         max_height: 2176,
         encoder: false,
+        supports_vbr: true,
+        supports_cbr: true,
     }]);
     let sw_fallback_caps = probed_decode_capabilities();
     assert_eq!(sw_fallback_caps.len(), 1);
@@ -267,6 +285,8 @@ fn probed_encode_capabilities_gates_hw_hevc_and_never_advertises_av1() {
         max_width: 4096,
         max_height: 2176,
         encoder: false,
+        supports_vbr: true,
+        supports_cbr: true,
     }];
     assert!(!supports_hardware_hevc_encoder_for(&legacy));
     let legacy_caps = probed_encode_capabilities_for(&legacy);
@@ -285,6 +305,8 @@ fn probed_encode_capabilities_gates_hw_hevc_and_never_advertises_av1() {
             max_width: 3840,
             max_height: 2160,
             encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -294,6 +316,8 @@ fn probed_encode_capabilities_gates_hw_hevc_and_never_advertises_av1() {
             max_width: 320,
             max_height: 240,
             encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
         },
     ];
     assert!(!supports_hardware_hevc_encoder_for(&sw_hevc));
@@ -312,6 +336,8 @@ fn probed_encode_capabilities_gates_hw_hevc_and_never_advertises_av1() {
             max_width: 4096,
             max_height: 2160,
             encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -321,6 +347,8 @@ fn probed_encode_capabilities_gates_hw_hevc_and_never_advertises_av1() {
             max_width: 4096,
             max_height: 2176,
             encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -330,6 +358,8 @@ fn probed_encode_capabilities_gates_hw_hevc_and_never_advertises_av1() {
             max_width: 3840,
             max_height: 2160,
             encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
         },
     ];
     assert!(supports_hardware_hevc_encoder_for(&full));

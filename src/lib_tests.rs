@@ -145,3 +145,44 @@ fn apply_jni_debug_log_dir_input_validates_null_blank_nul_and_valid_paths() {
     assert!(apply_jni_debug_log_dir_input(None));
     assert_eq!(rc_client_core::debug_log::debug_log_dir(), default_dir);
 }
+
+#[test]
+fn host_encoder_diagnostics_json_exposes_expected_camel_case_schema() {
+    let _guard = host_android::host_queue_test_lock();
+    host_android::reset_host_queues();
+
+    let idle = host_encoder_diagnostics_json();
+    assert_eq!(idle["nativeEnabled"].as_bool(), Some(false));
+    assert_eq!(idle["mode"].as_str(), Some("idle"));
+    assert_eq!(idle["surfaceGeneration"].as_u64(), Some(0));
+    assert_eq!(idle["encodedFrames"].as_u64(), Some(0));
+    assert_eq!(idle["keyframes"].as_u64(), Some(0));
+    assert_eq!(idle["droppedFrames"].as_u64(), Some(0));
+    assert_eq!(idle["idrRequests"].as_u64(), Some(0));
+    assert_eq!(idle["codecErrors"].as_u64(), Some(0));
+
+    host_encoder::surface::record_host_encoder_started(
+        "ndk_surface",
+        "hevc",
+        "c2.qti.hevc.encoder",
+        "vbr-full",
+        1080,
+        2400,
+        60,
+        7,
+        8_000_000,
+    );
+    let active = host_encoder_diagnostics_json();
+    assert_eq!(active["mode"].as_str(), Some("ndk_surface"));
+    assert_eq!(active["codec"].as_str(), Some("hevc"));
+    assert_eq!(active["encoderName"].as_str(), Some("c2.qti.hevc.encoder"));
+    assert_eq!(active["profileTier"].as_str(), Some("vbr-full"));
+    assert_eq!(active["width"].as_u64(), Some(1080));
+    assert_eq!(active["height"].as_u64(), Some(2400));
+    assert_eq!(active["fps"].as_u64(), Some(60));
+    assert_eq!(active["surfaceGeneration"].as_u64(), Some(7));
+    assert_eq!(active["appliedBitrateBps"].as_u64(), Some(8_000_000));
+    assert_eq!(active["effectiveCeilingBps"].as_u64(), Some(8_000_000));
+
+    host_android::reset_host_queues();
+}

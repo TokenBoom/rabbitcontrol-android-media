@@ -623,6 +623,8 @@ fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_f
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -632,6 +634,8 @@ fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_f
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -641,6 +645,8 @@ fn warm_hardware_caps_cache_exposes_hevc_and_av1_decode_while_supports_hevc_is_f
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
     ]);
 
@@ -739,6 +745,8 @@ fn warm_hardware_caps_cache_refreshes_encode_caps_when_hw_hevc_encoder_is_presen
             max_width: 4096,
             max_height: 2176,
             encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "av1".to_string(),
@@ -748,6 +756,8 @@ fn warm_hardware_caps_cache_refreshes_encode_caps_when_hw_hevc_encoder_is_presen
             max_width: 3840,
             max_height: 2160,
             encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "hevc".to_string(),
@@ -757,6 +767,8 @@ fn warm_hardware_caps_cache_refreshes_encode_caps_when_hw_hevc_encoder_is_presen
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
         CodecCandidate {
             codec: "h264".to_string(),
@@ -766,6 +778,8 @@ fn warm_hardware_caps_cache_refreshes_encode_caps_when_hw_hevc_encoder_is_presen
             max_width: 4096,
             max_height: 2176,
             encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
         },
     ]);
 

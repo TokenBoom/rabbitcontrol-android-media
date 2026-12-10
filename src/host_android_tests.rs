@@ -1062,3 +1062,436 @@ fn h264_pipeline_rejects_stale_hevc_idr_without_vps_and_reset_clears_codec_state
         assert!(cmds.pending_start_epoch.is_none());
     }
 }
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn native_surface_capture_handshake_prevents_aba_and_routes_idr_without_cmd_queue() {
+    use crate::host_encoder::surface::{
+        allocate_surface_generation, publish_native_surface, AcquiredWindow, NdkEncoderControl,
+    };
+
+    let _guard = host_queue_test_lock();
+    reset_host_queues();
+    let t0 = Instant::now();
+
+    let g1 = allocate_surface_generation();
+    let ctrl1 = Arc::new(NdkEncoderControl::new());
+    publish_native_surface(
+        g1,
+        AcquiredWindow::from_test_token(11).unwrap(),
+        1080,
+        2400,
+        Codec::Hevc,
+        Arc::clone(&ctrl1),
+    );
+
+    let cfg = PipelineConfig {
+        codec: Codec::Hevc,
+        resolution: Resolution::new(1080, 2400),
+        fps: 60,
+        bitrate_bps: 8_000_000,
+        ..PipelineConfig::default()
+    };
+    let mut cap = AndroidCaptureBackend::new_at(&cfg, t0);
+    let cmds = drain_host_encoder_commands_at(t0);
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        HostEncoderCommand::AttachSurface {
+            width: 1080,
+            height: 2400,
+            surface_generation,
+            codec: "hevc",
+        } if surface_generation == g1
+    ));
+    let wire = serde_json::to_value(&cmds[0]).expect("serialize AttachSurface");
+    assert_eq!(wire["kind"], "attach_surface");
+    assert_eq!(wire["surface_generation"], g1);
+    assert_eq!(wire["codec"], "hevc");
+
+    // Legacy Kotlin JNI frames must be dropped while native surface owns FRAME_QUEUE.
+    push_host_encoded_frame_with_timestamp_at(real_hevc_idr(1, true), true, 0, 1_000, t0);
+    assert!(cap
+        .next_frame_at(Duration::from_millis(1), t0)
+        .expect("ok")
+        .is_none());
+
+    // Wrong generation native frames must be rejected (ABA isolation).
+    assert!(!push_native_host_encoded_frame_at(
+        g1 + 99,
+        real_hevc_idr(2, true),
+        true,
+        0,
+        1_500,
+    ));
+    assert!(cap
+        .next_frame_at(Duration::from_millis(1), t0)
+        .expect("ok")
+        .is_none());
+
+    // Matching generation IDR is accepted and does NOT touch ENCODER_CMDS.
+    let idr = real_hevc_idr(3, true);
+    assert!(!push_native_host_encoded_frame_at(
+        g1,
+        idr.clone(),
+        true,
+        -5_000,
+        20_000
+    ));
+    assert!(drain_host_encoder_commands_at(t0).is_empty());
+    let frame = cap
+        .next_frame_at(Duration::from_millis(1), t0)
+        .expect("ok")
+        .expect("native IDR present");
+    let pkt = frame
+        .resource_guard
+        .as_ref()
+        .and_then(|g| g.downcast_ref::<AndroidEncodedPacket>())
+        .expect("packet attached");
+    assert_eq!(pkt.data, idr);
+
+    // Overflow in native mode returns true (overflow_needs_idr) without pushing to ENCODER_CMDS.
+    for i in 0..MAX_FRAME_QUEUE as u8 {
+        assert!(!push_native_host_encoded_frame_at(
+            g1,
+            sample_packet(i, false),
+            false,
+            0,
+            25_000 + u64::from(i) * 1_000,
+        ));
+    }
+    assert!(
+        push_native_host_encoded_frame_at(g1, sample_packet(99, false), false, 0, 50_000),
+        "overflow must return true so NDK worker triggers local IDR throttle"
+    );
+    assert!(
+        drain_host_encoder_commands_at(t0 + Duration::from_secs(1)).is_empty(),
+        "native overflow must never pollute ENCODER_CMDS"
+    );
+
+    // CaptureBackend::rebuild() signals NdkEncoderControl directly without ENCODER_CMDS.
+    cap.rebuild().expect("rebuild ok");
+    assert!(ctrl1.take_pending_idr());
+    assert!(drain_host_encoder_commands_at(t0).is_empty());
+
+    // Fatal encoder signal produces NativeEncoderFailedSentinel after normal timeout wait.
+    signal_native_encoder_failed(g1 + 50); // stale gen ignored
+    assert!(cap
+        .next_frame_at(Duration::from_millis(1), t0)
+        .expect("ok")
+        .is_none());
+    signal_native_encoder_failed(g1);
+    let sentinel = cap
+        .next_frame_at(Duration::from_millis(1), t0)
+        .expect("ok")
+        .expect("NativeEncoderFailedSentinel present");
+    assert!(sentinel
+        .resource_guard
+        .as_ref()
+        .is_some_and(|g| g.is::<NativeEncoderFailedSentinel>()));
+
+    // Dropping capture emits DetachSurface(g1) once.
+    drop(cap);
+    let detach_cmds = drain_host_encoder_commands_at(t0);
+    assert_eq!(detach_cmds.len(), 1);
+    assert!(matches!(
+        detach_cmds[0],
+        HostEncoderCommand::DetachSurface { surface_generation } if surface_generation == g1
+    ));
+}
+
+#[test]
+fn attach_and_detach_surface_command_folding_prevents_stale_cycles() {
+    let _guard = host_queue_test_lock();
+    reset_host_queues();
+    let t0 = Instant::now();
+
+    // Unconsumed AttachSurface(1) + DetachSurface(1) -> removes AttachSurface(1), keeps DetachSurface(1).
+    push_encoder_command_at(
+        HostEncoderCommand::AttachSurface {
+            width: 1080,
+            height: 2400,
+            surface_generation: 1,
+            codec: "hevc",
+        },
+        t0,
+    );
+    push_encoder_command_at(
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 1,
+        },
+        t0,
+    );
+    // Duplicate DetachSurface(1) deduplicated.
+    push_encoder_command_at(
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 1,
+        },
+        t0,
+    );
+    let cmds = drain_host_encoder_commands_at(t0);
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        cmds[0],
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 1
+        }
+    ));
+
+    // Newer AttachSurface(2) folds unconsumed DetachSurface(1) and rejects late DetachSurface(1).
+    push_encoder_command_at(
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 1,
+        },
+        t0,
+    );
+    push_encoder_command_at(
+        HostEncoderCommand::AttachSurface {
+            width: 720,
+            height: 1280,
+            surface_generation: 2,
+            codec: "h264",
+        },
+        t0,
+    );
+    push_encoder_command_at(
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 1,
+        },
+        t0,
+    );
+    let cmds2 = drain_host_encoder_commands_at(t0);
+    assert_eq!(cmds2.len(), 1);
+    assert!(matches!(
+        cmds2[0],
+        HostEncoderCommand::AttachSurface {
+            width: 720,
+            height: 1280,
+            surface_generation: 2,
+            codec: "h264",
+        }
+    ));
+
+    // Rapid churn: Detach(1) -> Attach(2) -> Detach(2) yields monotonic watermark DetachSurface(2),
+    // and any stale AttachSurface(1) arriving afterwards is rejected.
+    push_encoder_command_at(
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 1,
+        },
+        t0,
+    );
+    push_encoder_command_at(
+        HostEncoderCommand::AttachSurface {
+            width: 1080,
+            height: 2400,
+            surface_generation: 2,
+            codec: "hevc",
+        },
+        t0,
+    );
+    push_encoder_command_at(
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 2,
+        },
+        t0,
+    );
+    push_encoder_command_at(
+        HostEncoderCommand::AttachSurface {
+            width: 1080,
+            height: 2400,
+            surface_generation: 1,
+            codec: "hevc",
+        },
+        t0,
+    );
+    let cmds3 = drain_host_encoder_commands_at(t0);
+    assert_eq!(cmds3.len(), 1);
+    assert!(matches!(
+        cmds3[0],
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 2
+        }
+    ));
+
+    // Monotonic watermark collapsing: Detach(1) + Detach(3) + stale Detach(2) -> single Detach(3).
+    push_encoder_command_at(
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 1,
+        },
+        t0,
+    );
+    push_encoder_command_at(
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 3,
+        },
+        t0,
+    );
+    push_encoder_command_at(
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 2,
+        },
+        t0,
+    );
+    let cmds4 = drain_host_encoder_commands_at(t0);
+    assert_eq!(cmds4.len(), 1);
+    assert!(matches!(
+        cmds4[0],
+        HostEncoderCommand::DetachSurface {
+            surface_generation: 3
+        }
+    ));
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn native_encoder_early_failure_before_capture_creation_is_never_lost() {
+    use crate::host_encoder::surface::{
+        allocate_surface_generation, host_encoder_diagnostics_snapshot, publish_native_surface,
+        record_host_encoder_started, AcquiredWindow, NdkEncoderControl,
+    };
+
+    let _guard = host_queue_test_lock();
+    reset_host_queues();
+    let t0 = Instant::now();
+
+    let g = allocate_surface_generation();
+    let ctrl = Arc::new(NdkEncoderControl::new());
+    publish_native_surface(
+        g,
+        AcquiredWindow::from_test_token(77).unwrap(),
+        1080,
+        2400,
+        Codec::Hevc,
+        Arc::clone(&ctrl),
+    );
+    record_host_encoder_started(
+        "ndk_surface",
+        "hevc",
+        "c2.qti.hevc.encoder",
+        "vbr-full",
+        1080,
+        2400,
+        60,
+        g,
+        8_000_000,
+    );
+
+    // Simulate worker failing BEFORE AndroidCaptureBackend::new_at binds FRAME_QUEUE.native_generation:
+    ctrl.mark_failed();
+    signal_native_encoder_failed(g);
+
+    let cfg = PipelineConfig {
+        codec: Codec::Hevc,
+        resolution: Resolution::new(1080, 2400),
+        fps: 60,
+        bitrate_bps: 8_000_000,
+        ..PipelineConfig::default()
+    };
+    let mut cap = AndroidCaptureBackend::new_at(&cfg, t0);
+    let sentinel = cap
+        .next_frame_at(Duration::from_millis(1), t0)
+        .expect("ok")
+        .expect("early failure must surface NativeEncoderFailedSentinel");
+    assert!(sentinel
+        .resource_guard
+        .as_ref()
+        .is_some_and(|g| g.is::<NativeEncoderFailedSentinel>()));
+
+    drop(cap);
+    reset_host_queues();
+    assert_eq!(host_encoder_diagnostics_snapshot().mode, "idle");
+}
+
+#[test]
+fn active_hevc_session_midstream_oem_h264_downgrade_probes_and_recovers() {
+    let _guard = host_queue_test_lock();
+    reset_host_queues();
+    let t0 = Instant::now();
+    let hevc_cfg = PipelineConfig {
+        codec: Codec::Hevc,
+        resolution: Resolution::new(1080, 2400),
+        fps: 60,
+        bitrate_bps: 8_000_000,
+        ..PipelineConfig::default()
+    };
+    let mut cap = AndroidCaptureBackend::new_at(&hevc_cfg, t0);
+    let _ = drain_host_encoder_commands_at(t0);
+
+    // 1. Healthy HEVC session already established (`saw_matched_keyframe = true`).
+    let hevc_idr = real_hevc_idr(1, true);
+    push_host_encoded_frame_with_timestamp_at(
+        hevc_idr.clone(),
+        true,
+        0,
+        1_000,
+        t0 + Duration::from_millis(50),
+    );
+    let first = cap
+        .next_frame_at(Duration::from_millis(1), t0 + Duration::from_millis(50))
+        .expect("ok")
+        .expect("first HEVC IDR");
+    let mut enc = AndroidPassthroughEncoder::new(Codec::Hevc);
+    assert_eq!(
+        enc.encode(&first, false, Timestamp(u32::MAX))
+            .expect("ok")
+            .data,
+        hevc_idr
+    );
+
+    // 2. Active session suddenly receives an H.264 IDR (OEM MediaCodec ERROR_RECLAIMED fallback):
+    //    must emit 1 throttled RequestIdr probe, NOT immediately trip before grace window.
+    let t_downgrade = t0 + Duration::from_secs(5);
+    push_host_encoded_frame_with_timestamp_at(real_h264_idr(2), true, 0, 5_000_000, t_downgrade);
+    let probe_cmds = drain_host_encoder_commands_at(t_downgrade);
+    assert_eq!(probe_cmds.len(), 1);
+    assert!(matches!(probe_cmds[0], HostEncoderCommand::RequestIdr));
+
+    // A second H.264 IDR during grace window does NOT emit another RequestIdr storm.
+    push_host_encoded_frame_with_timestamp_at(
+        real_h264_idr(3),
+        true,
+        0,
+        5_500_000,
+        t_downgrade + Duration::from_millis(500),
+    );
+    assert!(
+        drain_host_encoder_commands_at(t_downgrade + Duration::from_millis(500)).is_empty(),
+        "must not spam RequestIdr during mid-session mismatch grace"
+    );
+    assert!(cap
+        .next_frame_at(
+            Duration::from_millis(1),
+            t_downgrade + CODEC_MISMATCH_GRACE - Duration::from_millis(10)
+        )
+        .expect("ok")
+        .is_none());
+
+    // 3. After CODEC_MISMATCH_GRACE with no matching HEVC IDR -> emits CodecMismatchSentinel.
+    let sentinel = cap
+        .next_frame_at(Duration::from_millis(1), t_downgrade + CODEC_MISMATCH_GRACE)
+        .expect("ok")
+        .expect("mid-session mismatch sentinel present");
+    let err = enc
+        .encode(&sentinel, false, Timestamp(u32::MAX))
+        .expect_err("must return non-fatal timeout for fallback");
+    assert!(matches!(err, rc_types::Error::Timeout(_)));
+    assert!(!err.is_fatal());
+
+    // 4. If a healthy HEVC IDR arrives before grace expires, mismatch timer resets cleanly.
+    let t_recover = t_downgrade + Duration::from_secs(10);
+    push_host_encoded_frame_with_timestamp_at(
+        real_hevc_idr(4, true),
+        true,
+        0,
+        15_000_000,
+        t_recover,
+    );
+    assert!(cap
+        .next_frame_at(Duration::from_millis(1), t_recover)
+        .expect("ok")
+        .is_some());
+    assert!(cap
+        .next_frame_at(Duration::from_millis(1), t_recover + Duration::from_secs(5))
+        .expect("ok")
+        .is_none());
+}

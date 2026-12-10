@@ -26,6 +26,10 @@ fn default_max_height() -> u32 {
     2160
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CodecCandidate {
     #[serde(default = "default_h264_codec")]
@@ -39,6 +43,10 @@ pub struct CodecCandidate {
     pub max_height: u32,
     #[serde(default)]
     pub encoder: bool,
+    #[serde(default = "default_true")]
+    pub supports_vbr: bool,
+    #[serde(default = "default_true")]
+    pub supports_cbr: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -140,6 +148,7 @@ pub(crate) fn supports_hardware_hevc_encoder_for(candidates: &[CodecCandidate]) 
     candidates.iter().any(|c| {
         c.encoder
             && c.hardware
+            && !c.name.is_empty()
             && Codec::parse_lossy(&c.codec) == Some(Codec::Hevc)
             && c.max_width >= MIN_HOST_HW_ENCODER_WIDTH
             && c.max_height >= MIN_HOST_HW_ENCODER_HEIGHT
@@ -168,6 +177,7 @@ pub(crate) fn probed_encode_capabilities_for(
         .filter(|c| {
             c.encoder
                 && c.hardware
+                && !c.name.is_empty()
                 && Codec::parse_lossy(&c.codec) == Some(Codec::Hevc)
                 && c.max_width >= MIN_HOST_HW_ENCODER_WIDTH
                 && c.max_height >= MIN_HOST_HW_ENCODER_HEIGHT
@@ -390,7 +400,7 @@ fn set_diag_codec(stream_codec: &str, name: String, hardware: bool, low_latency:
 }
 
 #[cfg(target_os = "android")]
-pub(super) mod sys {
+pub(crate) mod sys {
     use std::ffi::{c_char, c_void};
 
     #[repr(C)]
@@ -423,9 +433,27 @@ pub(super) mod sys {
     }
 
     pub const AMEDIA_OK: i32 = 0;
+    pub const AMEDIACODEC_INFO_TRY_AGAIN_LATER: isize = -1;
     pub const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
     pub const AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
+    pub const AMEDIACODEC_CONFIGURE_FLAG_ENCODE: u32 = 1;
     pub const AMEDIACODEC_BUFFER_FLAG_KEY_FRAME: u32 = 1;
+    pub const AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
+    pub const AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM: u32 = 4;
+    pub const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789;
+    pub const CLOCK_MONOTONIC: std::ffi::c_int = 1;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct Timespec {
+        pub tv_sec: std::ffi::c_long,
+        pub tv_nsec: std::ffi::c_long,
+    }
+
+    extern "C" {
+        pub fn android_get_device_api_level() -> std::ffi::c_int;
+        pub fn clock_gettime(clk_id: std::ffi::c_int, tp: *mut Timespec) -> std::ffi::c_int;
+    }
 
     #[link(name = "android")]
     extern "C" {
@@ -433,6 +461,10 @@ pub(super) mod sys {
             env: *mut jni::sys::JNIEnv,
             surface: jni::sys::jobject,
         ) -> *mut ANativeWindow;
+        pub fn ANativeWindow_toSurface(
+            env: *mut jni::sys::JNIEnv,
+            window: *mut ANativeWindow,
+        ) -> jni::sys::jobject;
         pub fn ANativeWindow_acquire(window: *mut ANativeWindow);
         pub fn ANativeWindow_release(window: *mut ANativeWindow);
     }
@@ -441,6 +473,7 @@ pub(super) mod sys {
     extern "C" {
         pub fn AMediaCodec_createCodecByName(name: *const c_char) -> *mut AMediaCodec;
         pub fn AMediaCodec_createDecoderByType(mime_type: *const c_char) -> *mut AMediaCodec;
+        pub fn AMediaCodec_createEncoderByType(mime_type: *const c_char) -> *mut AMediaCodec;
         pub fn AMediaCodec_delete(codec: *mut AMediaCodec) -> i32;
         pub fn AMediaCodec_configure(
             codec: *mut AMediaCodec,
@@ -449,10 +482,23 @@ pub(super) mod sys {
             crypto: *mut AMediaCrypto,
             flags: u32,
         ) -> i32;
+        pub fn AMediaCodec_createInputSurface(
+            codec: *mut AMediaCodec,
+            surface: *mut *mut ANativeWindow,
+        ) -> i32;
+        pub fn AMediaCodec_setParameters(
+            codec: *mut AMediaCodec,
+            params: *const AMediaFormat,
+        ) -> i32;
         pub fn AMediaCodec_start(codec: *mut AMediaCodec) -> i32;
         pub fn AMediaCodec_stop(codec: *mut AMediaCodec) -> i32;
         pub fn AMediaCodec_flush(codec: *mut AMediaCodec) -> i32;
         pub fn AMediaCodec_getInputBuffer(
+            codec: *mut AMediaCodec,
+            idx: usize,
+            out_size: *mut usize,
+        ) -> *mut u8;
+        pub fn AMediaCodec_getOutputBuffer(
             codec: *mut AMediaCodec,
             idx: usize,
             out_size: *mut usize,
@@ -645,6 +691,8 @@ impl AndroidSurfaceDecoder {
                 max_width: 3840,
                 max_height: 2160,
                 encoder: false,
+                supports_vbr: true,
+                supports_cbr: true,
             });
         }
 

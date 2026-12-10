@@ -1,7 +1,7 @@
 //! Android-facing controller primitives & full native session runtime JNI bridge.
 
 use jni::objects::{JObject, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jobject, jstring};
 use jni::JNIEnv;
 use rc_client_core::input_bridge::normalize_pointer;
 use rc_client_core::platform::DeviceHardwareInfo;
@@ -17,14 +17,15 @@ mod account;
 mod annexb;
 mod ffi_guard;
 mod host_android;
+mod host_encoder;
 mod ndk_audio;
 mod ndk_media;
 mod platform_android;
 mod runtime;
 
 use ffi_guard::{
-    catch_unwind_jboolean, catch_unwind_jbytearray, catch_unwind_jint, catch_unwind_jstring,
-    catch_unwind_jstring_or_fallback, catch_unwind_void,
+    catch_unwind_jboolean, catch_unwind_jbytearray, catch_unwind_jint, catch_unwind_jobject,
+    catch_unwind_jstring, catch_unwind_jstring_or_fallback, catch_unwind_void,
 };
 
 pub const CORE_ABI_VERSION: u32 = rc_client_core::version::CORE_ABI_VERSION;
@@ -1057,6 +1058,47 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setDebugLogDi
         } else {
             jni::sys::JNI_FALSE
         }
+    })
+}
+
+pub fn host_encoder_diagnostics_json() -> Value {
+    serde_json::to_value(host_encoder::surface::host_encoder_diagnostics_snapshot())
+        .unwrap_or_else(|_| json!({}))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_setNativeHostEncoderEnabled(
+    _: JNIEnv,
+    _: JObject,
+    enabled: jboolean,
+) -> jboolean {
+    catch_unwind_jboolean(|| {
+        if host_encoder::surface::set_native_host_encoder_enabled(enabled != 0) {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_acquireHostInputSurface(
+    mut env: JNIEnv,
+    _: JObject,
+    expected_generation: jlong,
+) -> jobject {
+    catch_unwind_jobject(&mut env, false, |env| {
+        host_encoder::surface::acquire_host_input_surface(env, expected_generation)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_hostEncoderDiagnostics(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jstring {
+    catch_unwind_jstring_or_fallback(&mut env, "{}", |env| {
+        string_to_jstr(env, &host_encoder_diagnostics_json().to_string())
     })
 }
 
