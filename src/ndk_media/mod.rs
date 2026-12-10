@@ -3,8 +3,6 @@
 //! with a dedicated low-latency output-drain worker thread.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(target_os = "android")]
-use std::sync::{Arc, Condvar};
 use std::sync::{Mutex, OnceLock};
 
 use rc_capture::FrameTexture;
@@ -54,6 +52,13 @@ pub struct MediaDiagnostics {
     pub rendered_frames: u64,
     pub dropped_frames: u64,
     pub surface_attached: bool,
+    pub input_dequeue_retries: u64,
+    pub input_dequeue_timeouts: u64,
+    pub input_dequeue_errors: u64,
+    pub input_buffer_too_small: u64,
+    pub need_keyframe_returns: u64,
+    pub input_dequeue_max_us: u64,
+    pub decode_max_us: u64,
 }
 
 static CODEC_CANDIDATES: OnceLock<Mutex<Vec<CodecCandidate>>> = OnceLock::new();
@@ -328,6 +333,7 @@ pub fn reset_media_diagnostics() {
     DIAG_RENDERED.store(0, Ordering::Release);
     DIAG_DROPPED.store(0, Ordering::Release);
     FIRST_FRAME_REPORTED.store(false, Ordering::Release);
+    input_policy::reset_input_diagnostics();
 }
 
 /// Returns true exactly once per session when the first decoded frame is rendered onto SurfaceView.
@@ -350,6 +356,7 @@ pub fn media_diagnostics() -> MediaDiagnostics {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let input_diag = input_policy::input_diag_snapshot();
     MediaDiagnostics {
         stream_codec,
         codec_name,
@@ -359,6 +366,13 @@ pub fn media_diagnostics() -> MediaDiagnostics {
         rendered_frames: rendered,
         dropped_frames: DIAG_DROPPED.load(Ordering::Acquire),
         surface_attached: has_attached_surface(),
+        input_dequeue_retries: input_diag.input_dequeue_retries,
+        input_dequeue_timeouts: input_diag.input_dequeue_timeouts,
+        input_dequeue_errors: input_diag.input_dequeue_errors,
+        input_buffer_too_small: input_diag.input_buffer_too_small,
+        need_keyframe_returns: input_diag.need_keyframe_returns,
+        input_dequeue_max_us: input_diag.input_dequeue_max_us,
+        decode_max_us: input_diag.decode_max_us,
     }
 }
 
@@ -553,6 +567,9 @@ pub fn has_attached_surface() -> bool {
     false
 }
 
+#[cfg(target_os = "android")]
+mod decoder_ops;
+mod input_policy;
 mod stream;
 #[cfg(target_os = "android")]
 use stream::{CodecOutputDrainer, DecoderStreamState};
@@ -566,6 +583,7 @@ pub struct AndroidSurfaceDecoder {
     active_pref_gen: u64,
     needs_keyframe: bool,
     pts_counter: u64,
+    min_input_buffer_bytes: usize,
 }
 
 #[cfg(target_os = "android")]
@@ -583,6 +601,7 @@ impl AndroidSurfaceDecoder {
             active_pref_gen: DECODE_PREF_GEN.load(Ordering::Acquire),
             needs_keyframe: true,
             pts_counter: 0,
+            min_input_buffer_bytes: 0,
         }
     }
 
@@ -631,14 +650,12 @@ impl AndroidSurfaceDecoder {
 
         let mut last_err = format!("no compatible {} decoder", self.stream.codec_kind.as_str());
         for cand in candidates {
-            let mut try_modes = Vec::new();
-            if cand.low_latency {
-                try_modes.push((true, true));
-                try_modes.push((true, false));
-            }
-            try_modes.push((false, false));
+            let try_modes = input_policy::build_configure_try_modes(
+                cand.low_latency,
+                self.min_input_buffer_bytes,
+            );
 
-            for (low_lat, vendor_keys) in try_modes {
+            for (low_lat, vendor_keys, apply_max_input_size) in try_modes {
                 let codec = if cand.name.is_empty() {
                     unsafe { sys::AMediaCodec_createDecoderByType(mime.as_ptr()) }
                 } else {
@@ -676,6 +693,14 @@ impl AndroidSurfaceDecoder {
                         k_max_h.as_ptr(),
                         self.stream.height.max(cand.max_height).max(2160) as i32,
                     );
+                    if apply_max_input_size && self.min_input_buffer_bytes > 0 {
+                        let k_max_in = CString::new("max-input-size").unwrap();
+                        sys::AMediaFormat_setInt32(
+                            fmt,
+                            k_max_in.as_ptr(),
+                            self.min_input_buffer_bytes.min(i32::MAX as usize) as i32,
+                        );
+                    }
                     if let Some(c0) = csd0 {
                         let k_csd0 = CString::new("csd-0").unwrap();
                         sys::AMediaFormat_setBuffer(
@@ -815,6 +840,7 @@ impl Decoder for AndroidSurfaceDecoder {
         kind: FrameKind,
         deadline_ts: Timestamp,
     ) -> Result<DecodeOutput> {
+        let _decode_timer = input_policy::DecodeDurationGuard::start();
         if let Some(ref d) = self.drainer {
             self.stream.apply_output_format_packed(d.take_output_size());
         }
@@ -868,97 +894,28 @@ impl Decoder for AndroidSurfaceDecoder {
         }
 
         if self.codec.is_null() || (is_idr && csd_changed) {
-            match self.stream.codec_kind {
-                Codec::H264 => {
-                    if let Some((sps, pps)) = h264_csd.as_ref() {
-                        if let Err(err) = self.configure_codec(window_ptr, Some(sps), Some(pps)) {
-                            return Err(Error::InvalidConfig(err));
-                        }
-                    } else {
-                        self.needs_keyframe = true;
-                        return Ok(DecodeOutput::NeedKeyframe);
-                    }
+            match self.configure_with_csd(window_ptr, h264_csd.as_ref(), hevc_csd0.as_deref()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.needs_keyframe = true;
+                    return self.return_need_keyframe();
                 }
-                Codec::Hevc => {
-                    if let Some(csd0) = hevc_csd0.as_ref() {
-                        if let Err(err) = self.configure_codec(window_ptr, Some(csd0), None) {
-                            return Err(Error::InvalidConfig(err));
-                        }
-                    } else {
-                        self.needs_keyframe = true;
-                        return Ok(DecodeOutput::NeedKeyframe);
-                    }
-                }
-                Codec::Av1 => {
-                    if let Err(err) = self.configure_codec(window_ptr, None, None) {
-                        return Err(Error::InvalidConfig(err));
-                    }
-                }
+                Err(err) => return Err(Error::InvalidConfig(err)),
             }
         }
 
         if self.needs_keyframe && !is_idr {
-            return Ok(DecodeOutput::NeedKeyframe);
+            return self.return_need_keyframe();
         }
 
-        // Fast non-blocking / micro-timeout input dequeue; wake output drainer and retry once if full
-        let mut in_idx = unsafe { sys::AMediaCodec_dequeueInputBuffer(self.codec, 1_500) };
-        if in_idx < 0 {
-            if let Some(ref d) = self.drainer {
-                d.notify_input_queued();
-            }
-            in_idx = unsafe { sys::AMediaCodec_dequeueInputBuffer(self.codec, 3_500) };
-            if in_idx < 0 {
-                self.needs_keyframe = true;
-                DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
-                return Ok(DecodeOutput::NeedKeyframe);
-            }
-        }
-
-        let mut cap = 0usize;
-        let buf_ptr =
-            unsafe { sys::AMediaCodec_getInputBuffer(self.codec, in_idx as usize, &mut cap) };
-        if buf_ptr.is_null() || cap < data.len() {
-            self.needs_keyframe = true;
-            return Ok(DecodeOutput::NeedKeyframe);
-        }
-
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, data.len());
-        }
-        let pts = self.pts_counter.saturating_mul(8_333);
-        self.pts_counter = self.pts_counter.wrapping_add(1);
-        let flags = if is_idr {
-            sys::AMEDIACODEC_BUFFER_FLAG_KEY_FRAME
-        } else {
-            0
-        };
-
-        let q_res = unsafe {
-            sys::AMediaCodec_queueInputBuffer(
-                self.codec,
-                in_idx as usize,
-                0,
-                data.len(),
-                pts,
-                flags,
-            )
-        };
-        if q_res != sys::AMEDIA_OK {
-            self.release_codec();
-            self.needs_keyframe = true;
-            return Ok(DecodeOutput::NeedKeyframe);
-        }
-
-        if is_idr {
-            self.needs_keyframe = false;
-        }
-        DIAG_DECODED.fetch_add(1, Ordering::Relaxed);
-        if let Some(ref d) = self.drainer {
-            d.notify_input_queued();
-        }
-
-        Ok(DecodeOutput::Frame(self.dummy_frame(deadline_ts)))
+        self.submit_packet_to_codec(
+            window_ptr,
+            data,
+            is_idr,
+            h264_csd.as_ref(),
+            hevc_csd0.as_deref(),
+            deadline_ts,
+        )
     }
 
     fn needs_keyframe(&self) -> bool {
@@ -966,16 +923,7 @@ impl Decoder for AndroidSurfaceDecoder {
     }
 
     fn flush(&mut self) -> Result<()> {
-        if !self.codec.is_null() {
-            if let Some(mut d) = self.drainer.take() {
-                d.stop_and_join();
-            }
-            unsafe {
-                let _ = sys::AMediaCodec_flush(self.codec);
-            }
-            self.drainer = Some(CodecOutputDrainer::spawn(self.codec));
-        }
-        self.needs_keyframe = true;
+        let _ = self.flush_codec_internal();
         Ok(())
     }
 }

@@ -430,6 +430,11 @@ impl CodecOutputDrainer {
 
     pub(super) fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Release);
+        {
+            // Synchronize with `wait_while` under `wake.0` so `notify_all()` can never be lost
+            // between the worker observing `stop == false` and parking on the condvar.
+            let _guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        }
         self.wake.1.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
