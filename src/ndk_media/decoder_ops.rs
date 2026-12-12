@@ -1,7 +1,6 @@
 //! Android NDK `AMediaCodec` input acquisition, leak-free buffer-capacity recovery,
 //! and safe flush/error lifecycle helpers for `AndroidSurfaceDecoder`.
 
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rc_decode::DecodeOutput;
@@ -17,7 +16,7 @@ use super::input_policy::{
     THROTTLE_TIMEOUT, THROTTLE_TOO_SMALL,
 };
 use super::stream::CodecOutputDrainer;
-use super::{sys, AndroidSurfaceDecoder, DIAG_DECODED, DIAG_DROPPED, DIAG_RENDERED};
+use super::{sys, AndroidSurfaceDecoder};
 
 impl AndroidSurfaceDecoder {
     #[inline]
@@ -39,7 +38,7 @@ impl AndroidSurfaceDecoder {
         }
         let res = unsafe { sys::AMediaCodec_flush(self.codec) };
         if res == sys::AMEDIA_OK {
-            self.drainer = Some(CodecOutputDrainer::spawn(self.codec));
+            self.drainer = Some(CodecOutputDrainer::spawn(self.codec, self.counters.clone()));
             true
         } else {
             self.release_codec();
@@ -127,7 +126,7 @@ impl AndroidSurfaceDecoder {
                     observe_input_dequeue_us(wait_us);
                     record_input_dequeue_retries(u64::from(retries));
                     record_input_dequeue_error();
-                    DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                    self.counters.add_dropped(1);
                     let codec_str = self.stream.codec_kind.as_str();
                     emit_diag_event_throttled(&THROTTLE_ERROR, || {
                         format!(
@@ -146,7 +145,7 @@ impl AndroidSurfaceDecoder {
                         observe_input_dequeue_us(wait_us);
                         record_input_dequeue_retries(u64::from(first_retries));
                         record_input_dequeue_error();
-                        DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                        self.counters.add_dropped(1);
                         let codec_str = self.stream.codec_kind.as_str();
                         emit_diag_event_throttled(&THROTTLE_ERROR, || {
                             format!(
@@ -173,7 +172,7 @@ impl AndroidSurfaceDecoder {
                             observe_input_dequeue_us(wait_us);
                             record_input_dequeue_retries(u64::from(total));
                             record_input_dequeue_error();
-                            DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                            self.counters.add_dropped(1);
                             let codec_str = self.stream.codec_kind.as_str();
                             emit_diag_event_throttled(&THROTTLE_ERROR, || {
                                 format!(
@@ -192,14 +191,14 @@ impl AndroidSurfaceDecoder {
                             observe_input_dequeue_us(wait_us);
                             record_input_dequeue_retries(u64::from(total));
                             record_input_dequeue_timeout();
-                            DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                            self.counters.add_dropped(1);
                             let codec_str = self.stream.codec_kind.as_str();
                             emit_diag_event_throttled(&THROTTLE_TIMEOUT, || {
                                 format!(
                                     "ndk_decode event=input_dequeue_timeout codec={codec_str} is_idr=true flushed=true retries={total} wait_us={wait_us} dec={} ren={} drop={}",
-                                    DIAG_DECODED.load(Ordering::Relaxed),
-                                    DIAG_RENDERED.load(Ordering::Relaxed),
-                                    DIAG_DROPPED.load(Ordering::Relaxed),
+                                    self.counters.decoded(),
+                                    self.counters.rendered(),
+                                    self.counters.dropped(),
                                 )
                             });
                             return self.return_need_keyframe();
@@ -211,14 +210,14 @@ impl AndroidSurfaceDecoder {
                     observe_input_dequeue_us(wait_us);
                     record_input_dequeue_retries(u64::from(retries));
                     record_input_dequeue_timeout();
-                    DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                    self.counters.add_dropped(1);
                     let codec_str = self.stream.codec_kind.as_str();
                     emit_diag_event_throttled(&THROTTLE_TIMEOUT, || {
                         format!(
                             "ndk_decode event=input_dequeue_timeout codec={codec_str} is_idr=false retries={retries} wait_us={wait_us} dec={} ren={} drop={}",
-                            DIAG_DECODED.load(Ordering::Relaxed),
-                            DIAG_RENDERED.load(Ordering::Relaxed),
-                            DIAG_DROPPED.load(Ordering::Relaxed),
+                            self.counters.decoded(),
+                            self.counters.rendered(),
+                            self.counters.dropped(),
                         )
                     });
                     self.needs_keyframe = true;
@@ -233,8 +232,8 @@ impl AndroidSurfaceDecoder {
                 emit_diag_event_throttled(&THROTTLE_SLOW, || {
                     format!(
                         "ndk_decode event=input_dequeue_slow codec={codec_str} is_idr={is_idr} retries={total_retries} wait_us={wait_us} dec={} ren={}",
-                        DIAG_DECODED.load(Ordering::Relaxed),
-                        DIAG_RENDERED.load(Ordering::Relaxed),
+                        self.counters.decoded(),
+                        self.counters.rendered(),
                     )
                 });
             }
@@ -243,7 +242,7 @@ impl AndroidSurfaceDecoder {
             let buf_ptr = unsafe { sys::AMediaCodec_getInputBuffer(self.codec, in_idx, &mut cap) };
             if buf_ptr.is_null() {
                 record_input_buffer_too_small();
-                DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                self.counters.add_dropped(1);
                 let codec_str = self.stream.codec_kind.as_str();
                 emit_diag_event_throttled(&THROTTLE_TOO_SMALL, || {
                     format!(
@@ -278,14 +277,14 @@ impl AndroidSurfaceDecoder {
                                 Ok(false) => {
                                     self.release_codec();
                                     self.needs_keyframe = true;
-                                    DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                                    self.counters.add_dropped(1);
                                     return self.return_need_keyframe();
                                 }
                                 Err(err) => {
                                     // Non-fatal: `configure_codec` already released the previous instance;
                                     // keep `rc-ctrl-decode` alive so a subsequent IDR can rebuild cleanly.
                                     record_input_dequeue_error();
-                                    DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                                    self.counters.add_dropped(1);
                                     emit_diag_event_throttled(&THROTTLE_ERROR, || {
                                         format!(
                                             "ndk_decode event=idr_reconfigure_failed codec={codec_str} hint={next_hint} err={err}"
@@ -300,7 +299,7 @@ impl AndroidSurfaceDecoder {
                             // rebuilds with the bumped `min_input_buffer_bytes`.
                             self.release_codec();
                             self.needs_keyframe = true;
-                            DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                            self.counters.add_dropped(1);
                             return self.return_need_keyframe();
                         }
                     }
@@ -308,7 +307,7 @@ impl AndroidSurfaceDecoder {
                 // Frame exceeds 4 MiB cap or OEM ignored `max-input-size` after reconfigure:
                 // flush returns all dequeued buffers cleanly per NDK spec (and releases on error).
                 let _ = self.flush_codec_internal();
-                DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                self.counters.add_dropped(1);
                 return self.return_need_keyframe();
             }
 
@@ -328,7 +327,7 @@ impl AndroidSurfaceDecoder {
             };
             if q_res != sys::AMEDIA_OK {
                 record_input_dequeue_error();
-                DIAG_DROPPED.fetch_add(1, Ordering::Relaxed);
+                self.counters.add_dropped(1);
                 let codec_str = self.stream.codec_kind.as_str();
                 emit_diag_event_throttled(&THROTTLE_ERROR, || {
                     format!(
@@ -344,7 +343,7 @@ impl AndroidSurfaceDecoder {
             if is_idr {
                 self.needs_keyframe = false;
             }
-            DIAG_DECODED.fetch_add(1, Ordering::Relaxed);
+            self.counters.add_decoded();
             if let Some(ref d) = self.drainer {
                 d.notify_input_queued();
             }

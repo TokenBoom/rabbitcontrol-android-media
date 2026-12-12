@@ -8,7 +8,7 @@ use rc_encode::Codec;
 use rc_types::FrameKind;
 
 #[cfg(target_os = "android")]
-use super::{sys, DIAG_DROPPED, DIAG_RENDERED};
+use super::{sys, DecoderCounters};
 use crate::annexb::{
     h264_sps_dimensions, hevc_sps_dimensions, inspect_annexb, inspect_av1_obus, inspect_hevc_annexb,
 };
@@ -275,7 +275,7 @@ pub(super) struct CodecOutputDrainer {
 
 #[cfg(target_os = "android")]
 impl CodecOutputDrainer {
-    pub(super) fn spawn(codec: *mut sys::AMediaCodec) -> Self {
+    pub(super) fn spawn(codec: *mut sys::AMediaCodec, counters: DecoderCounters) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let output_size = Arc::new(AtomicU64::new(0));
@@ -366,7 +366,7 @@ impl CodecOutputDrainer {
                         }
 
                         if dropped > 0 {
-                            DIAG_DROPPED.fetch_add(dropped, Ordering::Relaxed);
+                            counters.add_dropped(dropped);
                         }
                         if let Some(render_idx) = newest_idx {
                             unsafe {
@@ -375,7 +375,7 @@ impl CodecOutputDrainer {
                                 );
                             }
                             first_rendered = true;
-                            DIAG_RENDERED.fetch_add(1, Ordering::Release);
+                            counters.add_rendered();
                         }
 
                         let cur_seq = *wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());

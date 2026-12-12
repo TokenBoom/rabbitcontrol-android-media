@@ -22,6 +22,7 @@ mod ndk_audio;
 mod ndk_media;
 mod platform_android;
 mod runtime;
+mod window_media;
 
 use ffi_guard::{
     catch_unwind_jboolean, catch_unwind_jbytearray, catch_unwind_jint, catch_unwind_jobject,
@@ -552,6 +553,131 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pushImeSilent
             rt.push_ime_silent(s);
         }
     });
+}
+
+/// Window-mode input kinds for `Core.sendWindowInput` (`a`/`b`/`c` meaning per kind).
+const WINDOW_INPUT_MOVE: jint = 1;
+const WINDOW_INPUT_BUTTON: jint = 2;
+const WINDOW_INPUT_WHEEL: jint = 3;
+const WINDOW_INPUT_KEY: jint = 4;
+
+pub(crate) fn decode_window_input(kind: jint, a: jint, b: jint, c: jint) -> Option<InputEvent> {
+    match kind {
+        WINDOW_INPUT_MOVE => Some(InputEvent::MouseMove {
+            x: u16::try_from(a).ok()?,
+            y: u16::try_from(b).ok()?,
+        }),
+        WINDOW_INPUT_BUTTON => Some(InputEvent::MouseButton {
+            button: runtime::decode_mouse_button(a)?,
+            pressed: b != 0,
+        }),
+        WINDOW_INPUT_WHEEL => {
+            let delta = a.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            (delta != 0).then_some(InputEvent::MouseWheel {
+                delta,
+                horizontal: b != 0,
+            })
+        }
+        WINDOW_INPUT_KEY => Some(InputEvent::Key {
+            scancode: u16::try_from(a).ok()?,
+            pressed: b != 0,
+            modifiers: u8::try_from(c & 0xFF).ok()?,
+        }),
+        _ => None,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendWindowInput(
+    _: JNIEnv,
+    _: JObject,
+    window_id: jint,
+    kind: jint,
+    a: jint,
+    b: jint,
+    c: jint,
+) {
+    catch_unwind_void(|| {
+        let (Some(rt), Ok(wid)) = (runtime::global_runtime(), u32::try_from(window_id)) else {
+            return;
+        };
+        if wid == 0 {
+            return;
+        }
+        if let Some(ev) = decode_window_input(kind, a, b, c) {
+            rt.send_window_input_event(wid, ev);
+        }
+    });
+}
+
+/// Binds the Kotlin `Surface` that renders window stream `stream_id` (null unbinds and stops its decoder).
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_attachWindowSurface(
+    mut env: JNIEnv,
+    _: JObject,
+    stream_id: jint,
+    surface: JObject,
+) {
+    catch_unwind_void(|| {
+        let Ok(sid) = u8::try_from(stream_id) else {
+            return;
+        };
+        #[cfg(target_os = "android")]
+        {
+            let win = if surface.is_null() {
+                ptr::null_mut()
+            } else {
+                ndk_media::window_from_surface(&mut env, &surface)
+            };
+            window_media::attach_window(sid, win);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (&mut env, surface);
+            window_media::release_stream(sid);
+        }
+    });
+}
+
+/// Starts dragging a local file into remote window `window_id` at window point `(x, y)`;
+/// returns `{"blobId": n}` or throws a structured `UiError`.
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_startWindowFileDrop(
+    mut env: JNIEnv,
+    _: JObject,
+    window_id: jint,
+    x: jint,
+    y: jint,
+    path: JString,
+    file_name: JString,
+) -> jstring {
+    catch_unwind_jstring(&mut env, true, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            throw_resolved_ui_error(env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
+            return ptr::null_mut();
+        };
+        let Some(source) = jstr_to_string(env, &path).filter(|p| !p.trim().is_empty()) else {
+            throw_resolved_ui_error(
+                env,
+                codes::VALIDATION_INVALID_INPUT,
+                Some("缺少待拖放的文件路径".to_string()),
+            );
+            return ptr::null_mut();
+        };
+        let name = if file_name.is_null() {
+            None
+        } else {
+            jstr_to_string(env, &file_name).filter(|n| !n.trim().is_empty())
+        };
+        let wid = u32::try_from(window_id).unwrap_or(0);
+        match rt.start_window_file_drop(wid, x, y, PathBuf::from(source), name) {
+            Ok(blob_id) => string_to_jstr(env, &json!({ "blobId": blob_id }).to_string()),
+            Err(msg) => {
+                throw_resolved_ui_error(env, codes::TOOL_FILE_TRANSFER_FAILED, Some(msg));
+                ptr::null_mut()
+            }
+        }
+    })
 }
 
 #[no_mangle]

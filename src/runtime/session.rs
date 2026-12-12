@@ -30,6 +30,26 @@ use super::{
     OpenSessionRequest,
 };
 
+/// `IdrReason::DecoderNeedKeyframe` wire code.
+const WINDOW_IDR_REASON_DECODER_NEED_KEYFRAME: u8 = 0;
+
+/// Window-mode control messages a controller may send (host → controller replies are rejected).
+pub(super) fn is_controller_window_msg(msg: &DisplayControlMsg) -> bool {
+    matches!(
+        msg,
+        DisplayControlMsg::WindowListAppsReq
+            | DisplayControlMsg::WindowGetAppIconsReq { .. }
+            | DisplayControlMsg::WindowOpenAppReq { .. }
+            | DisplayControlMsg::WindowCloseReq { .. }
+            | DisplayControlMsg::WindowCloseAppReq { .. }
+            | DisplayControlMsg::WindowResizeReq { .. }
+            | DisplayControlMsg::WindowFocusReq { .. }
+            | DisplayControlMsg::WindowAudioControl { .. }
+            | DisplayControlMsg::WindowDisplayScheme { .. }
+            | DisplayControlMsg::WindowRequestIdr { .. }
+    )
+}
+
 #[allow(clippy::too_many_arguments, clippy::field_reassign_with_default)]
 pub(super) fn build_ui_session_config(
     req: &OpenSessionRequest,
@@ -253,6 +273,7 @@ impl AndroidRuntime {
                 Some(format!("启动会话线程失败: {err}")),
             )
         })?;
+        handle.set_window_frame_sink(Some(crate::window_media::frame_sink()));
         let install_result = {
             let mut slot = self.session.write().unwrap_or_else(|e| e.into_inner());
             if self.session_epoch.load(Ordering::Acquire) != my_epoch {
@@ -290,6 +311,7 @@ impl AndroidRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         self.last_session_running.store(false, Ordering::Release);
+        crate::window_media::reset();
         if let Some(handle) = old {
             if lock_remote {
                 handle.request_lock_on_disconnect();
@@ -490,9 +512,65 @@ impl AndroidRuntime {
             "cancel_remote_update" => {
                 handle.cancel_remote_update();
             }
+            "window_ctrl" => {
+                let msg: DisplayControlMsg = serde_json::from_value(cmd_json["msg"].clone())
+                    .map_err(|e| format!("无效窗口控制指令: {e}"))?;
+                if !is_controller_window_msg(&msg) {
+                    return Err("不支持的窗口控制指令".to_string());
+                }
+                handle.send_window_ctrl(msg);
+            }
+            "window_text" => {
+                let window_id = cmd_json["windowId"].as_u64().unwrap_or(0) as u32;
+                let text = cmd_json["text"].as_str().unwrap_or("").to_string();
+                if window_id != 0 {
+                    handle.send_window_unicode_text(window_id, text);
+                }
+            }
+            "window_cancel_file_drop" => {
+                if let Some(blob_id) = cmd_json["blobId"].as_u64() {
+                    handle.cancel_window_file_drop(blob_id);
+                }
+            }
+            "desktop_unlock" => {
+                let password = cmd_json["password"].as_str().unwrap_or("").to_string();
+                let username = cmd_json["username"]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let privacy = cmd_json
+                    .get("privacyAfterUnlock")
+                    .filter(|v| v.is_object())
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                handle.submit_desktop_unlock(password, username, privacy)?;
+            }
             other => return Err(format!("未知会话指令: {other}")),
         }
         Ok(())
+    }
+
+    /// Routes one input event to a shared remote app window (`window_id != 0`).
+    #[inline]
+    pub fn send_window_input_event(&self, window_id: u32, ev: InputEvent) {
+        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = g.as_ref() {
+            handle.send_window_input_fast(window_id, ev);
+        }
+    }
+
+    pub fn start_window_file_drop(
+        &self,
+        window_id: u32,
+        x: i32,
+        y: i32,
+        source_path: std::path::PathBuf,
+        override_filename: Option<String>,
+    ) -> Result<u64, String> {
+        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = g.as_ref() else {
+            return Err("当前无活动会话".to_string());
+        };
+        handle.start_window_file_drop(window_id, x, y, source_path, override_filename)
     }
 
     #[inline]
@@ -532,6 +610,16 @@ impl AndroidRuntime {
                     }
                 }
                 portmap_rules = handle.take_portmap_update();
+                let (idr_requests, idr_decoded) = crate::window_media::drain_signals();
+                for stream_id in idr_requests {
+                    handle.send_window_ctrl(DisplayControlMsg::WindowRequestIdr {
+                        stream_id,
+                        reason: WINDOW_IDR_REASON_DECODER_NEED_KEYFRAME,
+                    });
+                }
+                for (stream_id, frame_seq) in idr_decoded {
+                    handle.notify_window_idr_decoded(stream_id, frame_seq);
+                }
             } else {
                 running = false;
             }

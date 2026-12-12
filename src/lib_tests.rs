@@ -186,3 +186,37 @@ fn host_encoder_diagnostics_json_exposes_expected_camel_case_schema() {
 
     host_android::reset_host_queues();
 }
+
+#[test]
+fn decodes_window_input_kinds() {
+    use super::decode_window_input;
+    assert_eq!(
+        decode_window_input(1, 100, 65535, 0),
+        Some(InputEvent::MouseMove { x: 100, y: 65535 })
+    );
+    assert_eq!(decode_window_input(1, -1, 5, 0), None);
+    assert_eq!(
+        decode_window_input(2, 0, 1, 0),
+        Some(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true
+        })
+    );
+    assert_eq!(
+        decode_window_input(3, -40000, 1, 0),
+        Some(InputEvent::MouseWheel {
+            delta: i16::MIN,
+            horizontal: true
+        })
+    );
+    assert_eq!(decode_window_input(3, 0, 0, 0), None);
+    assert_eq!(
+        decode_window_input(4, 0x1E, 0, 0x102),
+        Some(InputEvent::Key {
+            scancode: 0x1E,
+            pressed: false,
+            modifiers: 0x02
+        })
+    );
+    assert_eq!(decode_window_input(9, 0, 0, 0), None);
+}
