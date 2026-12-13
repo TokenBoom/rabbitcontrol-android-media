@@ -228,7 +228,7 @@ impl Registry {
                 entry.awaiting_idr = true;
                 self.request_idr(stream_id, Some(seq));
             }
-            Err(TrySendError::Disconnected(_)) => self.release(stream_id),
+            Err(TrySendError::Disconnected(_)) => self.retire_worker(stream_id),
         }
     }
 
@@ -262,6 +262,12 @@ impl Registry {
         if let Some(res) = self.reservations.remove(&stream_id) {
             self.released_surfaces.push(res.surface);
         }
+        self.retire_worker(stream_id);
+    }
+
+    // A dead decoder invalidates only its own binding. An explicit replacement
+    // Surface may still be converting outside the registry lock.
+    fn retire_worker(&mut self, stream_id: u8) {
         if let Some(e) = self.streams.remove(&stream_id) {
             e.deactivate(&self.pending, stream_id);
             if let Some(surface) = e.surface.replace(None) {

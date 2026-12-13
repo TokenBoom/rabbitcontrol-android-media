@@ -246,6 +246,14 @@ fn bind_converted(
             return BeginAttach::Done(AttachOutcome::Invalidated);
         }
         *last = reservation_id;
+        // The worker can exit before another frame discovers the disconnected
+        // receiver. Only an explicit bind may replace it, never a delivery retry.
+        if r.streams
+            .get(&stream_id)
+            .is_some_and(|entry| entry.worker.as_ref().is_none_or(JoinHandle::is_finished))
+        {
+            r.retire_worker(stream_id);
+        }
         if let Some(entry) = r.streams.get(&stream_id) {
             if let Some(prev) = entry.surface.replace(Some(surface)) {
                 r.released_surfaces.push(prev);

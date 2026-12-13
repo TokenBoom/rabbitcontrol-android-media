@@ -1081,3 +1081,67 @@ fn unwinding_creator_clears_its_own_reservation_and_reference() {
     });
     assert_eq!(tracker.released_ids(), vec![1]);
 }
+
+#[test]
+fn failed_worker_cannot_cancel_a_concurrent_explicit_rebind() {
+    for observe_disconnect in [true, false] {
+        let (rendered_tx, rendered_rx) = mpsc::channel();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&spawns);
+        let reg = Arc::new(Mutex::new(Registry::with_spawner(
+            Arc::new(move |stream_id, res| {
+                Box::new(TrackingDecoder {
+                    stream_id,
+                    surface: Arc::clone(&res.surface),
+                    rendered: rendered_tx.clone(),
+                    permits: None,
+                    on_drop: None,
+                })
+            }),
+            Arc::new(move |name, task| {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    // The first thread exits without running the decoder loop.
+                    std::thread::Builder::new()
+                        .name(name)
+                        .spawn(move || drop(task))
+                } else {
+                    spawn_worker_thread(name, task)
+                }
+            }),
+        )));
+        let tracker = SurfaceTracker::new();
+        assert_eq!(
+            attach_window_in(&reg, 7, acquire_surface(&tracker, &reg, 1)),
+            AttachOutcome::Bound
+        );
+        let worker = with_locked_registry(&reg, |r| {
+            r.streams.get_mut(&7).unwrap().worker.take().unwrap()
+        });
+        worker.join().unwrap();
+        let outcome = dispatch_window_surface_attach(&reg, 7, false, || {
+            if observe_disconnect {
+                // Delivery discovers the dead receiver while JNI is acquiring the new Surface.
+                with_locked_registry(&reg, |r| {
+                    r.deliver(frame(7, 1, true));
+                    assert!(!r.streams.contains_key(&7));
+                    assert_eq!(r.drain(), (vec![], vec![]));
+                });
+            }
+            Some(acquire_surface(&tracker, &reg, 2))
+        });
+        assert_eq!(
+            outcome,
+            WindowSurfaceAttachDispatch::Attached(AttachOutcome::Bound)
+        );
+        assert_eq!(spawns.load(Ordering::Relaxed), 2);
+        assert_eq!(tracker.released_ids(), vec![1]);
+        with_locked_registry(&reg, |r| {
+            assert_eq!(r.drain(), (vec![7], vec![]));
+            assert_eq!(r.drain(), (vec![], vec![]));
+            r.deliver(frame(7, 2, true));
+        });
+        assert_eq!(recv_rendered(&rendered_rx).surface, Some((2, 1)));
+        detach_window_in(&reg, 7);
+        assert_eq!(tracker.released_ids(), vec![1, 2]);
+    }
+}
