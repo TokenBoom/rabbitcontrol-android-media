@@ -999,3 +999,50 @@ fn external_lan_peer_injection_and_multi_addr_lookup_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn window_command_ids_reject_zero_overflow_and_non_integers() {
+    use super::session::parse_window_id;
+    assert_eq!(parse_window_id(&serde_json::json!(42)), Ok(42));
+    assert_eq!(parse_window_id(&serde_json::json!(u32::MAX)), Ok(u32::MAX));
+    assert!(parse_window_id(&serde_json::json!(0)).is_err());
+    assert!(parse_window_id(&serde_json::json!(u64::from(u32::MAX) + 1)).is_err());
+    assert!(parse_window_id(&serde_json::json!(-1)).is_err());
+    assert!(parse_window_id(&serde_json::json!("42")).is_err());
+    assert!(parse_window_id(&serde_json::Value::Null).is_err());
+}
+
+#[test]
+fn privacy_after_unlock_rejects_explicit_invalid_values() {
+    use super::session::parse_privacy_after_unlock;
+    assert_eq!(parse_privacy_after_unlock(None), Ok(None));
+    assert_eq!(
+        parse_privacy_after_unlock(Some(&serde_json::Value::Null)),
+        Ok(None)
+    );
+    let ok = parse_privacy_after_unlock(Some(
+        &serde_json::json!({"mode": "privacy", "preset": "preset-2"}),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(ok.mode, "privacy");
+    assert_eq!(ok.preset, "preset-2");
+    assert!(parse_privacy_after_unlock(Some(&serde_json::json!("privacy"))).is_err());
+    assert!(parse_privacy_after_unlock(Some(&serde_json::json!({"preset": "preset-1"}))).is_err());
+}
+
+#[test]
+fn only_controller_window_messages_are_forwarded() {
+    use super::session::is_controller_window_msg;
+    use rc_client_core::display_ctrl::DisplayControlMsg;
+    assert!(is_controller_window_msg(
+        &DisplayControlMsg::WindowListAppsReq
+    ));
+    assert!(is_controller_window_msg(
+        &DisplayControlMsg::WindowFocusReq { window_id: 7 }
+    ));
+    assert!(!is_controller_window_msg(
+        &DisplayControlMsg::WindowListAppsResp { apps: vec![] }
+    ));
+    assert!(!is_controller_window_msg(&DisplayControlMsg::ListDisplays));
+}

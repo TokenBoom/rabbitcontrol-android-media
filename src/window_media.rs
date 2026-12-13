@@ -3,19 +3,28 @@
 //! (`stream_id` 1..=255) from core's [`WindowFrameSink`] to one dedicated decoder worker per
 //! stream, each rendering onto the Kotlin `Surface` bound through `Core.attachWindowSurface`.
 //!
-//! The sink runs synchronously on the session thread, so it only enqueues: a full queue drops the
-//! frame and asks the host for a fresh IDR instead of blocking. IDR requests and decoded-IDR
-//! acknowledgements are collected here and flushed to the session by `poll_session_updates`.
+//! Invariants:
+//! - The sink runs synchronously on the session thread and never blocks: at most
+//!   [`STREAM_QUEUE_DEPTH`] frames wait per stream (core's 2-frame queue cap). An overflow drops
+//!   the frame, marks the stream as awaiting a keyframe and rejects every following P frame until
+//!   an IDR is enqueued, so the decoder never sees a frame whose reference was discarded.
+//! - Each sink is bound to the registry generation it was created in; [`reset`] bumps the
+//!   generation, so callbacks from a session that is still shutting down cannot recreate workers.
+//! - Every stream binding owns a liveness flag checked under the signal lock: unbinding purges its
+//!   pending IDR requests/acks and a draining worker can no longer publish into a reused ID.
+//! - Worker threads are joined off the registry lock, so one slow decoder teardown never stalls
+//!   other streams' delivery or signal polling.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use rc_session::{WindowEncodedFrame, WindowFrameSink};
 
-/// Frames buffered per window stream before the sink starts dropping and requesting an IDR.
-const STREAM_QUEUE_DEPTH: usize = 3;
+/// Frames that may wait per window stream behind the one being decoded (core queue cap = 2).
+pub(crate) const STREAM_QUEUE_DEPTH: usize = 2;
 
 /// Outcome of handing one frame to a window decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +33,8 @@ pub(crate) enum WindowDecodeOutcome {
     Decoded,
     /// Decoder needs an IDR before it can continue (reference chain broken or codec reset).
     NeedKeyframe,
+    /// Nothing decodable in the packet (e.g. parameter sets only); neither an ack nor a request.
+    Skipped,
     /// No surface bound for this stream; frame discarded.
     NoSurface,
 }
@@ -34,24 +45,50 @@ pub(crate) trait WindowStreamDecoder: Send {
 }
 
 #[derive(Default)]
-struct PendingSignals {
-    idr_requests: Vec<u8>,
-    idr_decoded: Vec<(u8, u64)>,
+pub(crate) struct PendingSignals {
+    pub idr_requests: Vec<u8>,
+    pub idr_decoded: Vec<(u8, u64)>,
 }
 
-struct StreamEntry {
+impl PendingSignals {
+    fn purge(&mut self, stream_id: u8) {
+        self.idr_requests.retain(|id| *id != stream_id);
+        self.idr_decoded.retain(|(id, _)| *id != stream_id);
+    }
+}
+
+pub(crate) struct StreamEntry {
     tx: SyncSender<WindowEncodedFrame>,
     worker: Option<JoinHandle<()>>,
+    alive: Arc<AtomicBool>,
+    /// Set after a dropped frame; P frames are rejected until an IDR is enqueued.
+    awaiting_idr: bool,
     #[cfg(target_os = "android")]
     surface: Arc<crate::ndk_media::WindowSurfaceCell>,
 }
 
 impl StreamEntry {
-    fn shutdown(mut self) {
-        drop(self.tx);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+    /// Detaches this binding: stops signal publishing now and tears the worker down on a reaper
+    /// thread that first waits for the registry lock to be released, so decoder teardown never
+    /// runs while the caller still holds the registry.
+    fn retire(self, pending: &Mutex<PendingSignals>, stream_id: u8) {
+        {
+            let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.alive.store(false, Ordering::Release);
+            p.purge(stream_id);
         }
+        let Self { tx, worker, .. } = self;
+        // If the reaper cannot be spawned, dropping the closure drops `tx`, so the worker still
+        // exits on its own and the dropped handle simply detaches it.
+        let _ = std::thread::Builder::new()
+            .name(format!("rc-win-reap-{stream_id}"))
+            .spawn(move || {
+                drop(registry().lock().unwrap_or_else(|e| e.into_inner()));
+                drop(tx);
+                if let Some(handle) = worker {
+                    let _ = handle.join();
+                }
+            });
     }
 }
 
@@ -63,22 +100,24 @@ pub(crate) struct StreamResources {
     pub surface: Arc<crate::ndk_media::WindowSurfaceCell>,
 }
 
-struct Registry {
-    streams: HashMap<u8, StreamEntry>,
-    pending: Arc<Mutex<PendingSignals>>,
+pub(crate) struct Registry {
+    pub(crate) streams: HashMap<u8, StreamEntry>,
+    pub(crate) pending: Arc<Mutex<PendingSignals>>,
     factory: Arc<DecoderFactory>,
+    generation: u64,
 }
 
 impl Registry {
-    fn new(factory: Arc<DecoderFactory>) -> Self {
+    pub(crate) fn new(factory: Arc<DecoderFactory>) -> Self {
         Self {
             streams: HashMap::new(),
             pending: Arc::new(Mutex::new(PendingSignals::default())),
             factory,
+            generation: 0,
         }
     }
 
-    fn entry(&mut self, stream_id: u8) -> &mut StreamEntry {
+    pub(crate) fn entry(&mut self, stream_id: u8) -> &mut StreamEntry {
         let pending = Arc::clone(&self.pending);
         let factory = Arc::clone(&self.factory);
         self.streams.entry(stream_id).or_insert_with(|| {
@@ -88,51 +127,67 @@ impl Registry {
             };
             let decoder = factory(stream_id, &resources);
             let (tx, rx) = mpsc::sync_channel(STREAM_QUEUE_DEPTH);
+            let alive = Arc::new(AtomicBool::new(true));
+            let worker_alive = Arc::clone(&alive);
             let worker = std::thread::Builder::new()
                 .name(format!("rc-win-dec-{stream_id}"))
-                .spawn(move || run_stream_worker(stream_id, rx, decoder, pending))
+                .spawn(move || run_stream_worker(stream_id, rx, decoder, pending, worker_alive))
                 .ok();
             StreamEntry {
                 tx,
                 worker,
+                alive,
+                awaiting_idr: false,
                 #[cfg(target_os = "android")]
                 surface: resources.surface,
             }
         })
     }
 
-    fn deliver(&mut self, frame: WindowEncodedFrame) {
+    pub(crate) fn deliver(&mut self, frame: WindowEncodedFrame) {
         let stream_id = frame.stream_id;
         if stream_id == 0 {
             return;
         }
-        let result = self.entry(stream_id).tx.try_send(frame);
-        match result {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => push_idr_request(&self.pending, stream_id),
-            Err(TrySendError::Disconnected(_)) => {
-                if let Some(e) = self.streams.remove(&stream_id) {
-                    e.shutdown();
+        let is_idr = frame.is_idr;
+        let entry = self.entry(stream_id);
+        if entry.awaiting_idr && !is_idr {
+            push_idr_request(&self.pending, stream_id);
+            return;
+        }
+        match entry.tx.try_send(frame) {
+            Ok(()) => {
+                if is_idr {
+                    entry.awaiting_idr = false;
                 }
+            }
+            Err(TrySendError::Full(_)) => {
+                entry.awaiting_idr = true;
+                push_idr_request(&self.pending, stream_id);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.release(stream_id);
                 push_idr_request(&self.pending, stream_id);
             }
         }
     }
 
-    fn release(&mut self, stream_id: u8) {
+    pub(crate) fn release(&mut self, stream_id: u8) {
         if let Some(e) = self.streams.remove(&stream_id) {
-            e.shutdown();
+            e.retire(&self.pending, stream_id);
         }
     }
 
-    fn reset(&mut self) {
-        for (_, e) in self.streams.drain() {
-            e.shutdown();
+    pub(crate) fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let ids: Vec<u8> = self.streams.keys().copied().collect();
+        for id in ids {
+            self.release(id);
         }
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = PendingSignals::default();
     }
 
-    fn drain(&self) -> (Vec<u8>, Vec<(u8, u64)>) {
+    pub(crate) fn drain(&self) -> (Vec<u8>, Vec<(u8, u64)>) {
         let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut p.idr_requests),
@@ -141,7 +196,7 @@ impl Registry {
     }
 }
 
-fn push_idr_request(pending: &Mutex<PendingSignals>, stream_id: u8) {
+pub(crate) fn push_idr_request(pending: &Mutex<PendingSignals>, stream_id: u8) {
     let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
     if !p.idr_requests.contains(&stream_id) {
         p.idr_requests.push(stream_id);
@@ -153,38 +208,59 @@ fn run_stream_worker(
     rx: Receiver<WindowEncodedFrame>,
     mut decoder: Box<dyn WindowStreamDecoder>,
     pending: Arc<Mutex<PendingSignals>>,
+    alive: Arc<AtomicBool>,
 ) {
     while let Ok(frame) = rx.recv() {
-        match decoder.decode(&frame) {
+        if !alive.load(Ordering::Acquire) {
+            break;
+        }
+        let outcome = decoder.decode(&frame);
+        // Check liveness under the signal lock so an unbind (which purges under the same lock)
+        // can never be followed by a late publish from this retired binding.
+        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !alive.load(Ordering::Acquire) {
+            break;
+        }
+        match outcome {
             WindowDecodeOutcome::Decoded if frame.is_idr => {
-                pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .idr_decoded
-                    .push((stream_id, frame.frame_seq.0));
+                p.idr_decoded.push((stream_id, frame.frame_seq.0));
             }
-            WindowDecodeOutcome::NeedKeyframe => push_idr_request(&pending, stream_id),
-            WindowDecodeOutcome::Decoded | WindowDecodeOutcome::NoSurface => {}
+            WindowDecodeOutcome::NeedKeyframe => {
+                if !p.idr_requests.contains(&stream_id) {
+                    p.idr_requests.push(stream_id);
+                }
+            }
+            WindowDecodeOutcome::Decoded
+            | WindowDecodeOutcome::Skipped
+            | WindowDecodeOutcome::NoSurface => {}
         }
     }
 }
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
-fn registry() -> &'static Mutex<Registry> {
+pub(crate) fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::new(Arc::new(platform_decoder))))
 }
 
-fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+pub(crate) fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     f(&mut registry().lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Sink installed on every controller session via `SessionHandle::set_window_frame_sink`.
+/// Sink installed on a controller session via `SessionHandle::set_window_frame_sink`; inert once
+/// [`reset`] has run, even if the old session keeps delivering while it shuts down.
 pub fn frame_sink() -> WindowFrameSink {
-    Arc::new(|frame| with_registry(|r| r.deliver(frame)))
+    let generation = with_registry(|r| r.generation);
+    Arc::new(move |frame| {
+        with_registry(|r| {
+            if r.generation == generation {
+                r.deliver(frame);
+            }
+        })
+    })
 }
 
-/// Stops all window decoders (session closed or replaced).
+/// Stops all window decoders and invalidates every previously issued sink (session closed or replaced).
 pub fn reset() {
     with_registry(Registry::reset);
 }
@@ -291,6 +367,11 @@ mod android {
             };
             match dec.decode(&frame.data, kind, frame.encode_done_ts) {
                 Ok(DecodeOutput::NeedKeyframe) => WindowDecodeOutcome::NeedKeyframe,
+                // No payload: the decoder may have dropped into needs-keyframe state.
+                Ok(DecodeOutput::Nothing) if dec.needs_keyframe() => {
+                    WindowDecodeOutcome::NeedKeyframe
+                }
+                Ok(DecodeOutput::Nothing) => WindowDecodeOutcome::Skipped,
                 Ok(_) => WindowDecodeOutcome::Decoded,
                 Err(_) => {
                     self.decoder = None;

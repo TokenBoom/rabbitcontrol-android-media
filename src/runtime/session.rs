@@ -33,6 +33,26 @@ use super::{
 /// `IdrReason::DecoderNeedKeyframe` wire code.
 const WINDOW_IDR_REASON_DECODER_NEED_KEYFRAME: u8 = 0;
 
+/// Parses a remote window ID: must be a JSON integer in `1..=u32::MAX` (no silent truncation).
+pub(super) fn parse_window_id(raw: &Value) -> Result<u32, String> {
+    raw.as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v != 0)
+        .ok_or_else(|| format!("无效窗口 ID: {raw}"))
+}
+
+/// `privacyAfterUnlock`: absent or `null` means none; anything else must parse or the command fails.
+pub(super) fn parse_privacy_after_unlock(
+    raw: Option<&Value>,
+) -> Result<Option<rc_client_core::display_ctrl::DesktopUnlockPrivacyConfig>, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| format!("无效 privacyAfterUnlock: {e}")),
+    }
+}
+
 /// Window-mode control messages a controller may send (host → controller replies are rejected).
 pub(super) fn is_controller_window_msg(msg: &DisplayControlMsg) -> bool {
     matches!(
@@ -521,16 +541,17 @@ impl AndroidRuntime {
                 handle.send_window_ctrl(msg);
             }
             "window_text" => {
-                let window_id = cmd_json["windowId"].as_u64().unwrap_or(0) as u32;
-                let text = cmd_json["text"].as_str().unwrap_or("").to_string();
-                if window_id != 0 {
-                    handle.send_window_unicode_text(window_id, text);
-                }
+                let window_id = parse_window_id(&cmd_json["windowId"])?;
+                let text = cmd_json["text"]
+                    .as_str()
+                    .ok_or_else(|| "窗口文本缺少 text 字段".to_string())?;
+                handle.send_window_unicode_text(window_id, text.to_string());
             }
             "window_cancel_file_drop" => {
-                if let Some(blob_id) = cmd_json["blobId"].as_u64() {
-                    handle.cancel_window_file_drop(blob_id);
-                }
+                let blob_id = cmd_json["blobId"]
+                    .as_u64()
+                    .ok_or_else(|| "取消窗口拖放缺少有效 blobId".to_string())?;
+                handle.cancel_window_file_drop(blob_id);
             }
             "desktop_unlock" => {
                 let password = cmd_json["password"].as_str().unwrap_or("").to_string();
@@ -538,10 +559,7 @@ impl AndroidRuntime {
                     .as_str()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                let privacy = cmd_json
-                    .get("privacyAfterUnlock")
-                    .filter(|v| v.is_object())
-                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let privacy = parse_privacy_after_unlock(cmd_json.get("privacyAfterUnlock"))?;
                 handle.submit_desktop_unlock(password, username, privacy)?;
             }
             other => return Err(format!("未知会话指令: {other}")),
