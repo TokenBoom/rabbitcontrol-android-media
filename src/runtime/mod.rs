@@ -509,6 +509,7 @@ pub(crate) fn collect_signal_lan_addrs(preferred: &[SocketAddr]) -> Vec<String> 
 
 mod host;
 mod session;
+pub(crate) mod window_drop;
 pub use session::decode_mouse_button;
 #[cfg(test)]
 mod debug_log_tests;

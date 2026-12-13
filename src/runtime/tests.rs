@@ -240,7 +240,7 @@ fn resolve_connection_mode_and_relay_maps_modes_and_skips_lan_for_relay() {
     );
 }
 
-fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
+pub(super) fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
     let temp_dir = std::env::temp_dir().join(format!(
         "rc-android-{tag}-{}",
         std::time::SystemTime::now()

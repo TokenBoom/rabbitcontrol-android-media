@@ -428,12 +428,11 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendSessionCo
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
             return;
         };
-        if let Err(msg) = rt.send_command(&val) {
+        let kind = val["type"].as_str().unwrap_or("");
+        if let Some((code, detail)) = map_session_command_jni_error(kind, rt.send_command(&val)) {
             // Legacy commands keep their fire-and-forget contract; window-mode and unlock commands
             // surface failures as a structured UiError (messages never echo passwords or payloads).
-            if reports_command_errors(val["type"].as_str().unwrap_or("")) {
-                throw_resolved_ui_error(&mut env, codes::VALIDATION_INVALID_INPUT, Some(msg));
-            }
+            throw_resolved_ui_error(&mut env, code, Some(detail));
         }
     });
 }
@@ -444,6 +443,15 @@ pub(crate) fn reports_command_errors(kind: &str) -> bool {
         kind,
         "window_ctrl" | "window_text" | "window_cancel_file_drop" | "desktop_unlock"
     )
+}
+
+/// Maps a `sendSessionCommand` result to the JNI `UiError` code and detail thrown to Kotlin.
+pub(crate) fn map_session_command_jni_error(
+    kind: &str,
+    result: Result<(), String>,
+) -> Option<(&'static str, String)> {
+    let msg = result.err()?;
+    reports_command_errors(kind).then_some((codes::VALIDATION_INVALID_INPUT, msg))
 }
 
 #[no_mangle]
@@ -671,24 +679,31 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_startWindowFi
             throw_resolved_ui_error(env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
             return ptr::null_mut();
         };
-        let Some(source) = jstr_to_string(env, &path).filter(|p| !p.trim().is_empty()) else {
-            throw_resolved_ui_error(
-                env,
-                codes::VALIDATION_INVALID_INPUT,
-                Some("缺少待拖放的文件路径".to_string()),
-            );
-            return ptr::null_mut();
-        };
-        let name = if file_name.is_null() {
+        let raw_path = jstr_to_string(env, &path);
+        let raw_name = if file_name.is_null() {
             None
         } else {
-            jstr_to_string(env, &file_name).filter(|n| !n.trim().is_empty())
+            jstr_to_string(env, &file_name)
         };
-        let wid = u32::try_from(window_id).unwrap_or(0);
-        match rt.start_window_file_drop(wid, x, y, PathBuf::from(source), name) {
-            Ok(blob_id) => string_to_jstr(env, &json!({ "blobId": blob_id }).to_string()),
-            Err(msg) => {
-                throw_resolved_ui_error(env, codes::TOOL_FILE_TRANSFER_FAILED, Some(msg));
+        match runtime::window_drop::start_window_file_drop_json(
+            window_id,
+            x,
+            y,
+            raw_path,
+            raw_name,
+            |args| {
+                rt.start_window_file_drop(
+                    args.window_id,
+                    args.x,
+                    args.y,
+                    args.source_path,
+                    args.override_filename,
+                )
+            },
+        ) {
+            Ok(payload) => string_to_jstr(env, &payload),
+            Err(err) => {
+                throw_resolved_ui_error(env, err.code, Some(err.detail));
                 ptr::null_mut()
             }
         }

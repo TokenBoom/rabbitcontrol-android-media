@@ -26,7 +26,7 @@ use crate::platform_android::{
 };
 
 use super::{
-    resolve_connection_mode_and_relay, resolve_initial_stream_params, AndroidRuntime,
+    resolve_connection_mode_and_relay, resolve_initial_stream_params, window_drop, AndroidRuntime,
     OpenSessionRequest,
 };
 
@@ -559,10 +559,9 @@ impl AndroidRuntime {
                 handle.send_window_unicode_text(window_id, text.to_string());
             }
             "window_cancel_file_drop" => {
-                let blob_id = cmd_json["blobId"]
-                    .as_u64()
-                    .ok_or_else(|| "取消窗口拖放缺少有效 blobId".to_string())?;
-                handle.cancel_window_file_drop(blob_id);
+                window_drop::cancel_window_file_drop(cmd_json, |blob_id| {
+                    handle.cancel_window_file_drop(blob_id)
+                })?;
             }
             "desktop_unlock" => {
                 let password = cmd_json["password"].as_str().unwrap_or("").to_string();
