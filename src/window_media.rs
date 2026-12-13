@@ -15,9 +15,10 @@
 //!   creating threads or signals.
 //! - Every stream binding owns a liveness flag checked under the signal lock: unbinding purges its
 //!   pending IDR requests/acks and a draining worker can no longer publish into a reused ID.
-//! - IDR requests remember the newest frame sequence they must recover from; a decoded IDR only
-//!   withdraws a pending request when it is newer than that loss, so a stale request is never sent
-//!   after the picture already recovered and an older ack never hides a newer loss.
+//! - IDR requests track an optional sequence lower bound: `None` on a first bind before any frame
+//!   has been seen (satisfied by any decoded IDR, including 0), or `Some(n)` after seeing/losing up
+//!   to `n` (only satisfied by an IDR with `seq > n`). That way a stale request is withdrawn once
+//!   the picture recovers and an older ack never hides a newer loss.
 //! - Unbinding only deactivates under the registry lock; worker threads are closed and joined on
 //!   a reaper after the lock is released, so one slow decoder teardown never stalls other
 //!   streams' delivery or signal polling.
@@ -53,39 +54,54 @@ pub(crate) trait WindowStreamDecoder: Send {
 
 #[derive(Default)]
 pub(crate) struct PendingSignals {
-    pub idr_requests: Vec<u8>,
-    pub idr_decoded: Vec<(u8, u64)>,
-    /// Per pending request: the newest lost/undecodable frame sequence an IDR must follow.
-    loss_seq: HashMap<u8, u64>,
+    /// Pending IDR requests in insertion order: `(stream_id, after_seq)`.
+    /// Missing entry means no pending request; `None` means first bind with no frames seen yet;
+    /// `Some(n)` means an IDR must have `frame_seq > n`.
+    idr_requests: Vec<(u8, Option<u64>)>,
+    idr_decoded: Vec<(u8, u64)>,
 }
 
 impl PendingSignals {
     fn purge(&mut self, stream_id: u8) {
-        self.idr_requests.retain(|id| *id != stream_id);
+        self.idr_requests.retain(|(id, _)| *id != stream_id);
         self.idr_decoded.retain(|(id, _)| *id != stream_id);
-        self.loss_seq.remove(&stream_id);
     }
 
-    /// Records that `stream_id` needs an IDR newer than `after_seq`.
-    fn request(&mut self, stream_id: u8, after_seq: u64) {
-        if !self.idr_requests.contains(&stream_id) {
-            self.idr_requests.push(stream_id);
+    /// Records that `stream_id` needs an IDR. `None` represents a first bind with no frames seen
+    /// yet (any decoded IDR satisfies it); `Some(n)` requires an IDR strictly newer than `n`.
+    fn request(&mut self, stream_id: u8, after_seq: Option<u64>) {
+        if let Some((_, existing)) = self
+            .idr_requests
+            .iter_mut()
+            .find(|(id, _)| *id == stream_id)
+        {
+            // None (no frame yet) sorts before every observed sequence, including zero.
+            *existing = (*existing).max(after_seq);
+        } else {
+            self.idr_requests.push((stream_id, after_seq));
         }
-        let loss = self.loss_seq.entry(stream_id).or_insert(after_seq);
-        *loss = (*loss).max(after_seq);
     }
 
     /// Records a decoded IDR and withdraws the pending request it supersedes.
     fn ack(&mut self, stream_id: u8, idr_seq: u64) {
         self.idr_decoded.push((stream_id, idr_seq));
-        if self
-            .loss_seq
-            .get(&stream_id)
-            .is_some_and(|loss| idr_seq > *loss)
-        {
-            self.loss_seq.remove(&stream_id);
-            self.idr_requests.retain(|id| *id != stream_id);
-        }
+        self.idr_requests
+            .retain(|(id, bound)| *id != stream_id || bound.is_some_and(|loss| idr_seq <= loss));
+    }
+
+    fn drain(&mut self) -> (Vec<u8>, Vec<(u8, u64)>) {
+        let requests = self
+            .idr_requests
+            .drain(..)
+            .map(|(stream_id, _)| stream_id)
+            .collect();
+        let decoded = std::mem::take(&mut self.idr_decoded);
+        (requests, decoded)
+    }
+
+    #[cfg(test)]
+    fn requested_streams(&self) -> Vec<u8> {
+        self.idr_requests.iter().map(|(id, _)| *id).collect()
     }
 }
 
@@ -199,7 +215,7 @@ impl Registry {
             return;
         };
         if entry.awaiting_idr && !is_idr {
-            self.request_idr(stream_id, seq);
+            self.request_idr(stream_id, Some(seq));
             return;
         }
         match entry.tx.try_send(frame) {
@@ -210,7 +226,7 @@ impl Registry {
             }
             Err(TrySendError::Full(_)) => {
                 entry.awaiting_idr = true;
-                self.request_idr(stream_id, seq);
+                self.request_idr(stream_id, Some(seq));
             }
             Err(TrySendError::Disconnected(_)) => {
                 // The worker died; drop the binding. A new bind starts over with a fresh IDR request.
@@ -219,7 +235,7 @@ impl Registry {
         }
     }
 
-    fn request_idr(&self, stream_id: u8, after_seq: u64) {
+    fn request_idr(&self, stream_id: u8, after_seq: Option<u64>) {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -228,10 +244,7 @@ impl Registry {
 
     /// Asks for an IDR newer than everything seen so far on `stream_id` (used after (re)binding).
     pub(crate) fn request_fresh_idr(&self, stream_id: u8) {
-        self.request_idr(
-            stream_id,
-            self.last_seq.get(&stream_id).copied().unwrap_or(0),
-        );
+        self.request_idr(stream_id, self.last_seq.get(&stream_id).copied());
     }
 
     pub(crate) fn release(&mut self, stream_id: u8) {
@@ -252,11 +265,10 @@ impl Registry {
     }
 
     pub(crate) fn drain(&self) -> (Vec<u8>, Vec<(u8, u64)>) {
-        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            std::mem::take(&mut p.idr_requests),
-            std::mem::take(&mut p.idr_decoded),
-        )
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
     }
 }
 
@@ -277,7 +289,7 @@ pub(crate) fn push_idr_request(pending: &Mutex<PendingSignals>, stream_id: u8) {
     pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .request(stream_id, 0);
+        .request(stream_id, None);
 }
 
 fn run_stream_worker(
@@ -300,7 +312,7 @@ fn run_stream_worker(
         }
         match outcome {
             WindowDecodeOutcome::Decoded if frame.is_idr => p.ack(stream_id, frame.frame_seq.0),
-            WindowDecodeOutcome::NeedKeyframe => p.request(stream_id, frame.frame_seq.0),
+            WindowDecodeOutcome::NeedKeyframe => p.request(stream_id, Some(frame.frame_seq.0)),
             WindowDecodeOutcome::Decoded
             | WindowDecodeOutcome::Skipped
             | WindowDecodeOutcome::NoSurface => {}

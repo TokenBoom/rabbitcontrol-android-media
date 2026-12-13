@@ -229,7 +229,7 @@ mod review_pr10 {
         for seq in 2..=dropped {
             reg.deliver(frame(7, seq, false));
         }
-        assert_eq!(reg.pending.lock().unwrap().idr_requests, vec![7]);
+        assert_eq!(reg.pending.lock().unwrap().requested_streams(), vec![7]);
         resume.send(()).unwrap();
         assert_eq!(started.recv().unwrap(), 2);
         reg.deliver(frame(7, dropped + 1, false));
@@ -283,7 +283,8 @@ mod review_pr10 {
         let old = wm::frame_sink();
         wm::reset();
         old(frame(3, 13, true));
-        let resurrected = wm::with_registry(|r| r.streams.contains_key(&3));
+        let resurrected =
+            wm::with_registry(|r| r.streams.contains_key(&3) || r.last_seq.contains_key(&3));
         wm::reset();
         assert!(
             !resurrected,
@@ -425,5 +426,259 @@ mod review_pr10 {
             !recreated,
             "late frame spawned a new decoder worker for unbound stream 3"
         );
+    }
+
+    struct SequenceDecoder {
+        outcomes: std::collections::VecDeque<WindowDecodeOutcome>,
+        started: mpsc::Sender<(u8, u64)>,
+    }
+
+    impl WindowStreamDecoder for SequenceDecoder {
+        fn decode(&mut self, frame: &WindowEncodedFrame) -> WindowDecodeOutcome {
+            let _ = self.started.send((frame.stream_id, frame.frame_seq.0));
+            self.outcomes
+                .pop_front()
+                .unwrap_or(WindowDecodeOutcome::Decoded)
+        }
+    }
+
+    struct StepOutcomeDecoder {
+        started: mpsc::Sender<u64>,
+        resume: mpsc::Receiver<()>,
+        fail_seq: Option<u64>,
+    }
+
+    impl WindowStreamDecoder for StepOutcomeDecoder {
+        fn decode(&mut self, frame: &WindowEncodedFrame) -> WindowDecodeOutcome {
+            self.started.send(frame.frame_seq.0).unwrap();
+            let _ = self.resume.recv();
+            if self.fail_seq == Some(frame.frame_seq.0) {
+                WindowDecodeOutcome::NeedKeyframe
+            } else {
+                WindowDecodeOutcome::Decoded
+            }
+        }
+    }
+
+    #[test]
+    fn a1_first_bind_idr_zero_withdraws_request() {
+        let (mut reg, started) = registry_with(WindowDecodeOutcome::Decoded, Arc::default());
+        reg.entry(7);
+        reg.request_fresh_idr(7);
+        reg.deliver(frame(7, 0, true));
+        reg.deliver(frame(7, 1, false));
+        expect_started(&started, (7, 0));
+        expect_started(&started, (7, 1));
+        assert_eq!(reg.drain(), (vec![], vec![(7, 0)]));
+        assert_eq!(reg.drain(), (vec![], vec![]));
+        reg.reset();
+    }
+
+    #[test]
+    fn a2_seen_seq_zero_before_bind_requires_newer_idr() {
+        let (mut reg, started) = registry_with(WindowDecodeOutcome::Decoded, Arc::default());
+        // Observing frame 0 before bind records last_seq = 0 (distinct from unseen first bind).
+        reg.deliver(frame(7, 0, false));
+        assert!(reg.streams.is_empty());
+
+        reg.entry(7);
+        reg.request_fresh_idr(7);
+
+        // Duplicate IDR 0 still acks (7, 0) but must not withdraw a Some(0) request.
+        reg.deliver(frame(7, 0, true));
+        reg.deliver(frame(7, 0, false));
+        expect_started(&started, (7, 0));
+        expect_started(&started, (7, 0));
+        {
+            let p = reg.pending.lock().unwrap();
+            assert_eq!(p.requested_streams(), vec![7]);
+            assert_eq!(p.idr_decoded, vec![(7, 0)]);
+        }
+
+        // A strictly newer IDR 1 satisfies the still-pending request and preserves ACK order.
+        reg.deliver(frame(7, 1, true));
+        reg.deliver(frame(7, 2, false));
+        expect_started(&started, (7, 1));
+        expect_started(&started, (7, 2));
+        assert_eq!(reg.drain(), (vec![], vec![(7, 0), (7, 1)]));
+        assert_eq!(reg.drain(), (vec![], vec![]));
+        reg.reset();
+    }
+
+    #[test]
+    fn a2_failed_seq_zero_decode_requires_newer_idr() {
+        let (tx, started) = mpsc::channel();
+        let outcomes = Mutex::new(Some(std::collections::VecDeque::from([
+            WindowDecodeOutcome::NeedKeyframe,
+            WindowDecodeOutcome::Decoded,
+            WindowDecodeOutcome::Decoded,
+            WindowDecodeOutcome::Decoded,
+            WindowDecodeOutcome::Decoded,
+        ])));
+        let tx = Mutex::new(tx);
+        let mut reg = Registry::new(Arc::new(move |_, _| {
+            Box::new(SequenceDecoder {
+                outcomes: outcomes.lock().unwrap().take().unwrap(),
+                started: tx.lock().unwrap().clone(),
+            })
+        }));
+
+        reg.entry(7);
+        reg.request_fresh_idr(7);
+
+        // Decoding frame 0 fails, upgrading the pending bound from None to Some(0).
+        reg.deliver(frame(7, 0, true));
+        expect_started(&started, (7, 0));
+
+        // Duplicate IDR 0 decodes and acks, but 0 is not strictly greater than Some(0).
+        reg.deliver(frame(7, 0, true));
+        reg.deliver(frame(7, 0, false));
+        expect_started(&started, (7, 0));
+        expect_started(&started, (7, 0));
+        {
+            let p = reg.pending.lock().unwrap();
+            assert_eq!(p.requested_streams(), vec![7]);
+            assert_eq!(p.idr_decoded, vec![(7, 0)]);
+        }
+
+        // IDR 1 (> 0) satisfies the still-pending request.
+        reg.deliver(frame(7, 1, true));
+        reg.deliver(frame(7, 2, false));
+        expect_started(&started, (7, 1));
+        expect_started(&started, (7, 2));
+        assert_eq!(reg.drain(), (vec![], vec![(7, 0), (7, 1)]));
+        assert_eq!(reg.drain(), (vec![], vec![]));
+        reg.reset();
+    }
+
+    #[test]
+    fn a3_overflow_late_ack_recovery_and_later_drop_separate_polls() {
+        // Poll 1: late IDR 1 after P4 overflow must not clear the newer loss.
+        let (mut reg, _started, resume) = fill_and_overflow();
+        assert_eq!(reg.drain(), (vec![7], vec![(7, 1)]));
+        assert_eq!(reg.drain(), (vec![], vec![]));
+        drop(resume);
+        reg.reset();
+
+        // Poll 2 & 3: IDR 5 resolves P4 with no stale request, then a later P7 loss still requests recovery.
+        let (start, started) = mpsc::channel();
+        let (resume, tick) = mpsc::channel();
+        let dec = Mutex::new(Some(StepOutcomeDecoder {
+            started: start,
+            resume: tick,
+            fail_seq: Some(7),
+        }));
+        let mut reg = Registry::new(Arc::new(move |_, _| {
+            Box::new(dec.lock().unwrap().take().unwrap())
+        }));
+        reg.entry(7);
+        reg.deliver(frame(7, 1, true));
+        assert_eq!(started.recv().unwrap(), 1);
+        for seq in 2..=4 {
+            reg.deliver(frame(7, seq, false));
+        }
+        assert!(reg.streams[&7].awaiting_idr);
+        resume.send(()).unwrap();
+        assert_eq!(started.recv().unwrap(), 2);
+        reg.deliver(frame(7, 5, true));
+        resume.send(()).unwrap();
+        assert_eq!(started.recv().unwrap(), 3);
+        reg.deliver(frame(7, 6, false));
+        resume.send(()).unwrap();
+        assert_eq!(started.recv().unwrap(), 5);
+        resume.send(()).unwrap();
+        assert_eq!(started.recv().unwrap(), 6);
+        assert_eq!(reg.drain(), (vec![], vec![(7, 1), (7, 5)]));
+
+        reg.deliver(frame(7, 7, false));
+        reg.deliver(frame(7, 8, false));
+        resume.send(()).unwrap();
+        assert_eq!(started.recv().unwrap(), 7);
+        resume.send(()).unwrap();
+        assert_eq!(started.recv().unwrap(), 8);
+        assert_eq!(reg.drain(), (vec![7], vec![]));
+        assert_eq!(reg.drain(), (vec![], vec![]));
+        drop(resume);
+        reg.reset();
+    }
+
+    #[test]
+    fn a4_first_bind_isolated_from_other_stream_and_reset_allows_seq_zero() {
+        let gate = Arc::new(Mutex::new(()));
+        let (tx, started) = mpsc::channel();
+        let gate8 = gate.clone();
+        let mut reg = Registry::new(Arc::new(move |sid, _| {
+            Box::new(Scripted {
+                started: tx.clone(),
+                outcome: WindowDecodeOutcome::Decoded,
+                gate: if sid == 8 {
+                    gate8.clone()
+                } else {
+                    Arc::default()
+                },
+            })
+        }));
+        reg.entry(7);
+        reg.request_fresh_idr(7);
+        // A real loss on another stream must survive the first stream's recovery.
+        let held = gate.lock().unwrap();
+        reg.entry(8);
+        reg.deliver(frame(8, 0, true));
+        expect_started(&started, (8, 0));
+        for seq in 1..=(STREAM_QUEUE_DEPTH as u64 + 1) {
+            reg.deliver(frame(8, seq, false));
+        }
+        reg.deliver(frame(7, 0, true));
+        reg.deliver(frame(7, 1, false));
+        expect_started(&started, (7, 0));
+        expect_started(&started, (7, 1));
+        assert_eq!(reg.drain(), (vec![8], vec![(7, 0)]));
+        reg.reset();
+        drop(held);
+        assert!(reg.last_seq.is_empty());
+
+        reg.entry(7);
+        reg.request_fresh_idr(7);
+        reg.deliver(frame(7, 0, true));
+        reg.deliver(frame(7, 1, false));
+        expect_started(&started, (7, 0));
+        expect_started(&started, (7, 1));
+        assert_eq!(reg.drain(), (vec![], vec![(7, 0)]));
+    }
+
+    #[test]
+    fn a5_first_bind_without_frames_emits_request_once() {
+        let (mut reg, _started) = registry_with(WindowDecodeOutcome::Decoded, Arc::default());
+        reg.entry(7);
+        reg.request_fresh_idr(7);
+        assert_eq!(reg.drain(), (vec![7], vec![]));
+        assert_eq!(reg.drain(), (vec![], vec![]));
+        assert_eq!(reg.drain(), (vec![], vec![]));
+        assert!(reg.pending.lock().unwrap().idr_requests.is_empty());
+        reg.reset();
+    }
+
+    #[test]
+    fn pending_signals_merge_bounds_and_clear_metadata_on_drain() {
+        let mut pending = wm::PendingSignals::default();
+
+        // None upgrades to Some(n), and None never downgrades an existing Some(n).
+        pending.request(7, None);
+        pending.request(7, Some(3));
+        pending.request(7, None);
+        pending.request(7, Some(1));
+        pending.ack(7, 3);
+        assert_eq!(pending.requested_streams(), vec![7]);
+        pending.ack(7, 4);
+        assert!(pending.requested_streams().is_empty());
+        assert_eq!(pending.drain(), (vec![], vec![(7, 3), (7, 4)]));
+
+        // Draining clears request metadata so a later first-bind (None) is not polluted by prior bounds.
+        pending.request(7, Some(9));
+        pending.request(8, Some(2));
+        assert_eq!(pending.drain(), (vec![7, 8], vec![]));
+        pending.request(7, None);
+        pending.ack(7, 0);
+        assert_eq!(pending.drain(), (vec![], vec![(7, 0)]));
     }
 }
