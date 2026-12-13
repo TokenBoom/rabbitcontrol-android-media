@@ -654,7 +654,7 @@ mod review_pr10 {
         assert_eq!(reg.drain(), (vec![7], vec![]));
         assert_eq!(reg.drain(), (vec![], vec![]));
         assert_eq!(reg.drain(), (vec![], vec![]));
-        assert!(reg.pending.lock().unwrap().idr_requests.is_empty());
+        assert!(reg.pending.lock().unwrap().requested_streams().is_empty());
         reg.reset();
     }
 
@@ -671,14 +671,26 @@ mod review_pr10 {
         assert_eq!(pending.requested_streams(), vec![7]);
         pending.ack(7, 4);
         assert!(pending.requested_streams().is_empty());
-        assert_eq!(pending.drain(), (vec![], vec![(7, 3), (7, 4)]));
+        assert_eq!(
+            pending.drain_with_clock(&wm::RecoveryClock::Monotonic),
+            (vec![], vec![(7, 3), (7, 4)])
+        );
 
         // Draining clears request metadata so a later first-bind (None) is not polluted by prior bounds.
         pending.request(7, Some(9));
         pending.request(8, Some(2));
-        assert_eq!(pending.drain(), (vec![7, 8], vec![]));
+        assert_eq!(
+            pending.drain_with_clock(&wm::RecoveryClock::Monotonic),
+            (vec![7, 8], vec![])
+        );
         pending.request(7, None);
         pending.ack(7, 0);
-        assert_eq!(pending.drain(), (vec![], vec![(7, 0)]));
+        assert_eq!(
+            pending.drain_with_clock(&wm::RecoveryClock::Monotonic),
+            (vec![], vec![(7, 0)])
+        );
     }
 }
+
+#[path = "window_media/recovery_tests.rs"]
+mod recovery_tests;

@@ -19,9 +19,15 @@
 //!   has been seen (satisfied by any decoded IDR, including 0), or `Some(n)` after seeing/losing up
 //!   to `n` (only satisfied by an IDR with `seq > n`). That way a stale request is withdrawn once
 //!   the picture recovers and an older ack never hides a newer loss.
+//! - Successfully enqueued IDRs are tracked per binding (at most 3 in flight: 1 decoding + 2
+//!   queued). While a qualifying in-flight IDR can still satisfy a pending request, polling defers
+//!   emitting that request up to `rc_session::watchdog::DEFAULT_STALL_US` from the first
+//!   qualifying candidate's enqueue time, avoiding redundant IDR requests that truncate P frames.
 //! - Unbinding only deactivates under the registry lock; worker threads are closed and joined on
 //!   a reaper after the lock is released, so one slow decoder teardown never stalls other
 //!   streams' delivery or signal polling.
+
+mod recovery;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +36,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use rc_session::{WindowEncodedFrame, WindowFrameSink};
+
+pub(crate) use recovery::PendingSignals;
+use recovery::RecoveryClock;
 
 /// Frames that may wait per window stream behind the one being decoded (core queue cap = 2).
 pub(crate) const STREAM_QUEUE_DEPTH: usize = 2;
@@ -50,59 +59,6 @@ pub(crate) enum WindowDecodeOutcome {
 /// Decoder backend for one window stream; the Android build wraps `AndroidSurfaceDecoder`.
 pub(crate) trait WindowStreamDecoder: Send {
     fn decode(&mut self, frame: &WindowEncodedFrame) -> WindowDecodeOutcome;
-}
-
-#[derive(Default)]
-pub(crate) struct PendingSignals {
-    /// Pending IDR requests in insertion order: `(stream_id, after_seq)`.
-    /// Missing entry means no pending request; `None` means first bind with no frames seen yet;
-    /// `Some(n)` means an IDR must have `frame_seq > n`.
-    idr_requests: Vec<(u8, Option<u64>)>,
-    idr_decoded: Vec<(u8, u64)>,
-}
-
-impl PendingSignals {
-    fn purge(&mut self, stream_id: u8) {
-        self.idr_requests.retain(|(id, _)| *id != stream_id);
-        self.idr_decoded.retain(|(id, _)| *id != stream_id);
-    }
-
-    /// Records that `stream_id` needs an IDR. `None` represents a first bind with no frames seen
-    /// yet (any decoded IDR satisfies it); `Some(n)` requires an IDR strictly newer than `n`.
-    fn request(&mut self, stream_id: u8, after_seq: Option<u64>) {
-        if let Some((_, existing)) = self
-            .idr_requests
-            .iter_mut()
-            .find(|(id, _)| *id == stream_id)
-        {
-            // None (no frame yet) sorts before every observed sequence, including zero.
-            *existing = (*existing).max(after_seq);
-        } else {
-            self.idr_requests.push((stream_id, after_seq));
-        }
-    }
-
-    /// Records a decoded IDR and withdraws the pending request it supersedes.
-    fn ack(&mut self, stream_id: u8, idr_seq: u64) {
-        self.idr_decoded.push((stream_id, idr_seq));
-        self.idr_requests
-            .retain(|(id, bound)| *id != stream_id || bound.is_some_and(|loss| idr_seq <= loss));
-    }
-
-    fn drain(&mut self) -> (Vec<u8>, Vec<(u8, u64)>) {
-        let requests = self
-            .idr_requests
-            .drain(..)
-            .map(|(stream_id, _)| stream_id)
-            .collect();
-        let decoded = std::mem::take(&mut self.idr_decoded);
-        (requests, decoded)
-    }
-
-    #[cfg(test)]
-    fn requested_streams(&self) -> Vec<u8> {
-        self.idr_requests.iter().map(|(id, _)| *id).collect()
-    }
 }
 
 pub(crate) struct StreamEntry {
@@ -155,6 +111,7 @@ pub(crate) struct Registry {
     pub(crate) streams: HashMap<u8, StreamEntry>,
     pub(crate) pending: Arc<Mutex<PendingSignals>>,
     factory: Arc<DecoderFactory>,
+    clock: RecoveryClock,
     generation: u64,
     /// Deactivated bindings awaiting [`teardown`] once the registry lock is released.
     retired: Vec<(u8, StreamEntry)>,
@@ -164,10 +121,15 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub(crate) fn new(factory: Arc<DecoderFactory>) -> Self {
+        Self::with_clock(factory, RecoveryClock::Monotonic)
+    }
+
+    fn with_clock(factory: Arc<DecoderFactory>, clock: RecoveryClock) -> Self {
         Self {
             streams: HashMap::new(),
             pending: Arc::new(Mutex::new(PendingSignals::default())),
             factory,
+            clock,
             generation: 0,
             retired: Vec::new(),
             last_seq: HashMap::new(),
@@ -210,15 +172,27 @@ impl Registry {
         let seq = frame.frame_seq.0;
         let last = self.last_seq.entry(stream_id).or_insert(seq);
         *last = (*last).max(seq);
-        let is_idr = frame.is_idr;
         let Some(entry) = self.streams.get_mut(&stream_id) else {
             return;
         };
+        let is_idr = frame.is_idr;
         if entry.awaiting_idr && !is_idr {
             self.request_idr(stream_id, Some(seq));
             return;
         }
-        match entry.tx.try_send(frame) {
+        // Publish successful IDR admission before the worker can publish completion.
+        // Release the signal lock before processing either error (both can reacquire it).
+        let sent = if is_idr {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let result = entry.tx.try_send(frame);
+            if result.is_ok() {
+                pending.note_idr_enqueued(stream_id, seq, self.clock.now());
+            }
+            result
+        } else {
+            entry.tx.try_send(frame)
+        };
+        match sent {
             Ok(()) => {
                 if is_idr {
                     entry.awaiting_idr = false;
@@ -228,10 +202,7 @@ impl Registry {
                 entry.awaiting_idr = true;
                 self.request_idr(stream_id, Some(seq));
             }
-            Err(TrySendError::Disconnected(_)) => {
-                // The worker died; drop the binding. A new bind starts over with a fresh IDR request.
-                self.release(stream_id);
-            }
+            Err(TrySendError::Disconnected(_)) => self.release(stream_id),
         }
     }
 
@@ -268,7 +239,7 @@ impl Registry {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .drain()
+            .drain_with_clock(&self.clock)
     }
 }
 
@@ -304,18 +275,21 @@ fn run_stream_worker(
             break;
         }
         let outcome = decoder.decode(&frame);
+        // Normal P frames without a keyframe failure hold no in-flight IDR candidate and emit no
+        // signal, so avoid taking the signal lock on the hot path.
+        if !frame.is_idr && !matches!(outcome, WindowDecodeOutcome::NeedKeyframe) {
+            continue;
+        }
         // Check liveness under the signal lock so an unbind (which purges under the same lock)
-        // can never be followed by a late publish from this retired binding.
+        // can never be followed by a late publish or candidate removal from this retired binding.
         let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
         if !alive.load(Ordering::Acquire) {
             break;
         }
-        match outcome {
-            WindowDecodeOutcome::Decoded if frame.is_idr => p.ack(stream_id, frame.frame_seq.0),
-            WindowDecodeOutcome::NeedKeyframe => p.request(stream_id, Some(frame.frame_seq.0)),
-            WindowDecodeOutcome::Decoded
-            | WindowDecodeOutcome::Skipped
-            | WindowDecodeOutcome::NoSurface => {}
+        if frame.is_idr {
+            p.finish_idr(stream_id, frame.frame_seq.0, outcome);
+        } else {
+            p.request(stream_id, Some(frame.frame_seq.0));
         }
     }
 }
