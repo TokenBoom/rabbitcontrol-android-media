@@ -22,6 +22,7 @@ type CancelHandler = Box<dyn FnOnce(u64) -> bool + Send>;
 
 struct FakeSessionState {
     running: AtomicBool,
+    panic_at: Mutex<Option<&'static str>>,
     lock_on_disconnect_calls: AtomicUsize,
     detach_terminals_calls: AtomicUsize,
     disconnect_calls: AtomicUsize,
@@ -37,6 +38,7 @@ impl FakeSessionState {
     fn new() -> Self {
         Self {
             running: AtomicBool::new(true),
+            panic_at: Mutex::new(None),
             lock_on_disconnect_calls: AtomicUsize::new(0),
             detach_terminals_calls: AtomicUsize::new(0),
             disconnect_calls: AtomicUsize::new(0),
@@ -54,6 +56,9 @@ impl FakeSessionState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(event);
+        if *self.panic_at.lock().unwrap() == Some(event) {
+            panic!("injected panic in {event}");
+        }
     }
 
     fn subscribe_disconnect(&self) -> mpsc::Receiver<()> {
@@ -859,4 +864,68 @@ fn detach_and_install_drop_retired_resources_outside_session_lock() {
         CloseSlotResult::Closed
     );
     assert_eq!(count.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn panic_during_close_does_not_wedge_reopen_or_join_twice() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    for phase in ["lock_remote", "detach_terminals", "disconnect", "join"] {
+        let slot = RwLock::new(SessionSlot::<FakeSession>::default());
+        let epoch = AtomicU64::new(1);
+        let (old, state) = FakeSession::new();
+        install_fake(&slot, &epoch, 1, old);
+        *state.panic_at.lock().unwrap() = Some(phase);
+        let borrow = (phase == "disconnect").then(|| super::borrow_active_session(&slot).unwrap());
+        assert!(catch_unwind(AssertUnwindSafe(|| disconnect(
+            &slot,
+            true,
+            Duration::ZERO,
+            || {}
+        )))
+        .is_err());
+        if borrow.is_some() {
+            assert_eq!(
+                prepare_for_open(&slot, &epoch, 1, Duration::ZERO, || {}),
+                OpenPrepOutcome::CleanupIncomplete
+            );
+        }
+        drop(borrow);
+        assert_eq!(
+            prepare_for_open(&slot, &epoch, 1, Duration::ZERO, || {}),
+            OpenPrepOutcome::Ready,
+            "{phase}"
+        );
+        assert_eq!(state.join_calls.load(Ordering::Acquire), 1, "{phase}");
+        assert_eq!(state.lock_on_disconnect_calls.load(Ordering::Acquire), 1);
+        let (new, _) = FakeSession::new();
+        install_fake(&slot, &epoch, 1, new);
+        assert_eq!(
+            disconnect(&slot, false, Duration::ZERO, || {}),
+            CloseSlotResult::Closed
+        );
+    }
+}
+
+#[test]
+fn panic_while_releasing_media_allows_reclaim() {
+    struct FailRelease;
+    impl Drop for FailRelease {
+        fn drop(&mut self) {
+            panic!("injected media release failure");
+        }
+    }
+    let slot = RwLock::new(SessionSlot::<FakeSession>::default());
+    let epoch = AtomicU64::new(1);
+    let (old, state) = FakeSession::new();
+    install_fake(&slot, &epoch, 1, old);
+    let target = slot.read().unwrap().disconnect_target();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        close_slot(&slot, target, false, Duration::ZERO, || FailRelease)
+    }))
+    .is_err());
+    assert_eq!(
+        prepare_for_open(&slot, &epoch, 1, Duration::ZERO, || {}),
+        OpenPrepOutcome::Ready
+    );
+    assert_eq!(state.join_calls.load(Ordering::Acquire), 1);
 }

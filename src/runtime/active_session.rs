@@ -388,12 +388,14 @@ where
             }
         }
         SessionSlot::Active(_) => {
+            // Run the callback before committing Closing. If it unwinds, the
+            // existing handle is still owned by the slot and can be closed again.
+            on_detach_active();
             let token = next_close_token();
             let old = match std::mem::replace(slot, SessionSlot::Closing(token)) {
                 SessionSlot::Active(old) => old,
                 _ => unreachable!(),
             };
-            on_detach_active();
             DetachLocked::Detached {
                 old,
                 token,
@@ -403,32 +405,42 @@ where
     }
 }
 
-fn restore_pending_reclaim<H>(
-    slot: &RwLock<SessionSlot<H>>,
+/// JNI catches panics. Never strand the slot in Closing if cleanup unwinds.
+/// Keep ownership for later reclaim until join takes the unique handle.
+struct ClosingSlotGuard<'a, H> {
+    slot: &'a RwLock<SessionSlot<H>>,
     token: CloseToken,
-    session: ActiveSession<H>,
-) {
-    let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
-    if matches!(*guard, SessionSlot::Closing(cur) if cur == token) {
-        *guard = SessionSlot::PendingReclaim(session);
+    reclaim: Option<ActiveSession<H>>,
+}
+
+impl<H> Drop for ClosingSlotGuard<'_, H> {
+    fn drop(&mut self) {
+        let mut slot = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        if matches!(*slot, SessionSlot::Closing(token) if token == self.token) {
+            *slot = match self.reclaim.take() {
+                Some(old) => SessionSlot::PendingReclaim(old),
+                None => SessionSlot::Idle,
+            };
+        }
     }
 }
 
-fn clear_closing_slot<H>(slot: &RwLock<SessionSlot<H>>, token: CloseToken) {
-    let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
-    if matches!(*guard, SessionSlot::Closing(cur) if cur == token) {
-        *guard = SessionSlot::Idle;
-    }
-}
-
-fn finish_detached_close<H: ManagedSession>(
+fn finish_detached_close<H: ManagedSession, Cleanup>(
     slot: &RwLock<SessionSlot<H>>,
     session: ActiveSession<H>,
     token: CloseToken,
     is_reclaim: bool,
     lock_remote: bool,
     borrow_wait_budget: Duration,
+    cleanup: Option<Cleanup>,
 ) -> CloseSlotResult {
+    let mut closing = ClosingSlotGuard {
+        slot,
+        token,
+        reclaim: Some(session),
+    };
+    drop(cleanup);
+    let session = closing.reclaim.as_ref().expect("detached session");
     if !is_reclaim {
         if lock_remote {
             session.handle.request_lock_on_disconnect();
@@ -458,8 +470,8 @@ fn finish_detached_close<H: ManagedSession>(
             }
         }
         if *in_flight > 0 {
+            // The count lock is released before the closing guard takes the slot lock.
             drop(in_flight);
-            restore_pending_reclaim(slot, token, session);
             return CloseSlotResult::TimedOut;
         }
     }
@@ -468,23 +480,18 @@ fn finish_detached_close<H: ManagedSession>(
         id,
         handle,
         borrow_state,
-    } = session;
+    } = closing.reclaim.take().expect("detached session");
     match Arc::try_unwrap(handle) {
         Ok(unique_handle) => {
             unique_handle.join_session();
-            clear_closing_slot(slot, token);
             CloseSlotResult::Closed
         }
         Err(shared_handle) => {
-            restore_pending_reclaim(
-                slot,
-                token,
-                ActiveSession {
-                    id,
-                    handle: shared_handle,
-                    borrow_state,
-                },
-            );
+            closing.reclaim = Some(ActiveSession {
+                id,
+                handle: shared_handle,
+                borrow_state,
+            });
             CloseSlotResult::RefLeak
         }
     }
@@ -515,8 +522,6 @@ where
         }
         detach_for_close_locked(&mut guard, || cleanup = Some(on_detach_active()))
     };
-    drop(cleanup);
-
     match detached {
         DetachLocked::Idle => CloseSlotResult::Idle,
         DetachLocked::AlreadyClosing => CloseSlotResult::AlreadyClosing,
@@ -532,6 +537,7 @@ where
             is_reclaim,
             lock_remote,
             borrow_wait_budget,
+            cleanup,
         ),
     }
 }
@@ -601,7 +607,6 @@ where
             }
             detach_for_close_locked(&mut guard, || cleanup = Some(on_detach_active()))
         };
-        drop(cleanup);
         let DetachLocked::Detached {
             old,
             token,
@@ -610,8 +615,15 @@ where
         else {
             break InstallOutcome::CleanupIncomplete;
         };
-        if finish_detached_close(slot, old, token, is_reclaim, false, borrow_wait_budget)
-            != CloseSlotResult::Closed
+        if finish_detached_close(
+            slot,
+            old,
+            token,
+            is_reclaim,
+            false,
+            borrow_wait_budget,
+            cleanup,
+        ) != CloseSlotResult::Closed
         {
             break InstallOutcome::CleanupIncomplete;
         }
