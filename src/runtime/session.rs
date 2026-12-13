@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, RwLockReadGuard};
 use std::time::Duration;
 
 use rc_client_core::app_prefs::ConnectionMode;
@@ -13,6 +13,7 @@ use rc_client_core::signal_client::{ConnectGrant, SignalClientHandle};
 use rc_client_core::ui_error::{
     classify_signal_error, codes, resolve_ui_error, ErrorPlatform, IntoUiError, UiError,
 };
+use rc_client_core::window_drop_worker::WINDOW_DROP_SHUTDOWN_TIMEOUT;
 use rc_input::{InputEvent, MouseButton};
 use rc_session::auth::OwnerTicketSigner;
 use serde_json::{json, Value};
@@ -25,10 +26,23 @@ use crate::platform_android::{
     drain_inbound_clipboard_texts, push_local_clipboard_text, push_silent_ime_text,
 };
 
+use super::active_session::{
+    self, InstallOutcome, OpenPrepOutcome, SessionSlot, NO_ACTIVE_SESSION_MSG,
+};
 use super::{
-    resolve_connection_mode_and_relay, resolve_initial_stream_params, window_drop, AndroidRuntime,
+    resolve_connection_mode_and_relay, resolve_initial_stream_params, AndroidRuntime,
     OpenSessionRequest,
 };
+
+fn session_cleanup_incomplete_error() -> UiError {
+    resolve_ui_error(
+        codes::COMMON_UNKNOWN,
+        ErrorPlatform::Android,
+        &[],
+        None,
+        Some("上一会话仍在清理中，请稍后重试".to_string()),
+    )
+}
 
 /// `IdrReason::DecoderNeedKeyframe` wire code.
 const WINDOW_IDR_REASON_DECODER_NEED_KEYFRAME: u8 = 0;
@@ -284,9 +298,22 @@ impl AndroidRuntime {
         );
 
         // Disconnect any previous session cleanly before spawning the new one.
-        self.close_active_session_only(false);
-        if self.session_epoch.load(Ordering::Acquire) != my_epoch {
-            return Ok(json!({ "cancelled": true }));
+        // Epoch is verified under the session write lock so a stale open never closes a newer handle.
+        match active_session::prepare_for_open(
+            &self.session,
+            &self.session_epoch,
+            my_epoch,
+            WINDOW_DROP_SHUTDOWN_TIMEOUT,
+            || {
+                crate::window_media::reset();
+                self.last_session_running.store(false, Ordering::Release);
+            },
+        ) {
+            OpenPrepOutcome::Ready => {}
+            OpenPrepOutcome::Cancelled => return Ok(json!({ "cancelled": true })),
+            OpenPrepOutcome::CleanupIncomplete => {
+                return Err(session_cleanup_incomplete_error());
+            }
         }
 
         reset_media_diagnostics();
@@ -299,29 +326,28 @@ impl AndroidRuntime {
                 Some(format!("启动会话线程失败: {err}")),
             )
         })?;
-        let install_result = {
-            let mut slot = self.session.write().unwrap_or_else(|e| e.into_inner());
-            if self.session_epoch.load(Ordering::Acquire) != my_epoch {
-                Err(handle)
-            } else {
-                // Window-media generation changes only under the session lock (here and in
-                // close_active_session_only), so a delayed close can never invalidate this sink.
+        match active_session::install_session(
+            &self.session,
+            &self.session_epoch,
+            my_epoch,
+            handle,
+            WINDOW_DROP_SHUTDOWN_TIMEOUT,
+            || {
                 crate::window_media::reset();
-                handle.set_window_frame_sink(Some(crate::window_media::frame_sink()));
-                let prev = slot.replace(handle);
+                self.last_session_running.store(false, Ordering::Release);
+            },
+            |h| {
+                // Window-media generation changes only under the session lock (here and in
+                // close/detach), so a delayed close can never invalidate this sink.
+                crate::window_media::reset();
+                h.set_window_frame_sink(Some(crate::window_media::frame_sink()));
                 self.last_session_running.store(true, Ordering::Release);
-                Ok(prev)
-            }
-        };
-        match install_result {
-            Ok(superseded) => {
-                if let Some(prev) = superseded {
-                    prev.join();
-                }
-            }
-            Err(stale_handle) => {
-                stale_handle.join();
-                return Ok(json!({ "cancelled": true }));
+            },
+        ) {
+            InstallOutcome::Installed => {}
+            InstallOutcome::Cancelled => return Ok(json!({ "cancelled": true })),
+            InstallOutcome::CleanupIncomplete => {
+                return Err(session_cleanup_incomplete_error());
             }
         }
 
@@ -333,28 +359,38 @@ impl AndroidRuntime {
         }))
     }
 
-    pub(super) fn close_active_session_only(&self, lock_remote: bool) {
-        let old = {
-            let mut slot = self.session.write().unwrap_or_else(|e| e.into_inner());
-            let old = slot.take();
-            if old.is_some() {
+    pub(super) fn close_active_session_only(
+        &self,
+        lock_remote: bool,
+        target: active_session::CloseCondition<'_>,
+    ) {
+        let res = active_session::close_slot(
+            &self.session,
+            target,
+            lock_remote,
+            WINDOW_DROP_SHUTDOWN_TIMEOUT,
+            || {
                 crate::window_media::reset();
-            }
-            old
-        };
-        self.last_session_running.store(false, Ordering::Release);
-        if let Some(handle) = old {
-            if lock_remote {
-                handle.request_lock_on_disconnect();
-            }
-            let _ = handle.tools().detach_all_terminals();
-            handle.join();
-        }
+                self.last_session_running.store(false, Ordering::Release);
+            },
+        );
+        active_session::log_close_anomaly("close_active_session_only", res);
     }
 
     pub fn disconnect_session(&self, lock_remote: bool) {
+        let guard = self.session.read().unwrap_or_else(|e| e.into_inner());
+        self.disconnect_observed_session(guard, lock_remote);
+    }
+
+    fn disconnect_observed_session(
+        &self,
+        guard: RwLockReadGuard<'_, SessionSlot>,
+        lock_remote: bool,
+    ) {
+        let target = guard.disconnect_target();
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
-        self.close_active_session_only(lock_remote);
+        drop(guard);
+        self.close_active_session_only(lock_remote, target);
     }
 
     pub fn on_network_changed(&self) {
@@ -374,7 +410,7 @@ impl AndroidRuntime {
             self.ensure_signal_started();
         }
         let g = self.session.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = g.as_ref() {
+        if let Some(handle) = g.active_handle() {
             handle.send(SessionCommand::ProbeNow);
         }
     }
@@ -382,7 +418,7 @@ impl AndroidRuntime {
     pub fn request_idr(&self) {
         request_keyframe();
         let g = self.session.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = g.as_ref() {
+        if let Some(handle) = g.active_handle() {
             handle.request_idr();
         }
     }
@@ -393,15 +429,26 @@ impl AndroidRuntime {
     }
 
     pub fn send_command(&self, cmd_json: &Value) -> Result<(), String> {
-        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let Some(handle) = g.as_ref() else {
-            return Err("当前无活动会话".to_string());
+        active_session::dispatch_session_command(&self.session, cmd_json, |g, kind| {
+            self.dispatch_locked_command(g, kind, cmd_json)
+        })
+    }
+
+    fn dispatch_locked_command(
+        &self,
+        g: RwLockReadGuard<'_, SessionSlot>,
+        kind: &str,
+        cmd_json: &Value,
+    ) -> Result<(), String> {
+        let Some(handle) = g.active_handle() else {
+            return Err(NO_ACTIVE_SESSION_MSG.to_string());
         };
-        let kind = cmd_json["type"].as_str().unwrap_or("");
         match kind {
             "disconnect" => {
-                drop(g);
-                self.disconnect_session(cmd_json["lockRemote"].as_bool().unwrap_or(false));
+                self.disconnect_observed_session(
+                    g,
+                    cmd_json["lockRemote"].as_bool().unwrap_or(false),
+                );
             }
             "set_watch_only" => {
                 let enabled = cmd_json["enabled"].as_bool().unwrap_or(false);
@@ -558,11 +605,6 @@ impl AndroidRuntime {
                     .ok_or_else(|| "窗口文本缺少 text 字段".to_string())?;
                 handle.send_window_unicode_text(window_id, text.to_string());
             }
-            "window_cancel_file_drop" => {
-                window_drop::cancel_window_file_drop(cmd_json, |blob_id| {
-                    handle.cancel_window_file_drop(blob_id)
-                })?;
-            }
             "desktop_unlock" => {
                 let password = cmd_json["password"].as_str().unwrap_or("").to_string();
                 let username = cmd_json["username"]
@@ -581,7 +623,7 @@ impl AndroidRuntime {
     #[inline]
     pub fn send_window_input_event(&self, window_id: u32, ev: InputEvent) {
         let g = self.session.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = g.as_ref() {
+        if let Some(handle) = g.active_handle() {
             handle.send_window_input_fast(window_id, ev);
         }
     }
@@ -594,17 +636,20 @@ impl AndroidRuntime {
         source_path: std::path::PathBuf,
         override_filename: Option<String>,
     ) -> Result<u64, String> {
-        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let Some(handle) = g.as_ref() else {
-            return Err("当前无活动会话".to_string());
-        };
-        handle.start_window_file_drop(window_id, x, y, source_path, override_filename)
+        active_session::start_window_file_drop(
+            &self.session,
+            window_id,
+            x,
+            y,
+            source_path,
+            override_filename,
+        )
     }
 
     #[inline]
     pub fn send_input_event(&self, ev: InputEvent) {
         let g = self.session.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = g.as_ref() {
+        if let Some(handle) = g.active_handle() {
             handle.send_input(ev);
         }
     }
@@ -615,9 +660,10 @@ impl AndroidRuntime {
         let mut terminal_events: Vec<Value> = Vec::new();
         let mut portmap_rules = None;
         let running;
+        let running_changed;
         {
             let g = self.session.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = g.as_ref() {
+            if let Some(handle) = g.active_handle() {
                 running = handle.is_running();
                 while let Some(u) = handle.try_recv_update() {
                     if let Ok(v) = serde_json::to_value(&u) {
@@ -651,10 +697,10 @@ impl AndroidRuntime {
             } else {
                 running = false;
             }
+            // Do not let a late poll overwrite the state of a newly installed session.
+            running_changed = self.last_session_running.swap(running, Ordering::AcqRel) != running;
         }
         let clipboard_texts = drain_inbound_clipboard_texts();
-        let prev_running = self.last_session_running.swap(running, Ordering::AcqRel);
-        let running_changed = prev_running != running;
         let emit_media = include_media || check_unreported_first_frame();
 
         if !running_changed
@@ -729,7 +775,7 @@ impl AndroidRuntime {
 
     pub fn terminal_cached_font(&self, font_id: &str) -> Result<Vec<u8>, UiError> {
         let session = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let handle = session.as_ref().ok_or_else(|| {
+        let handle = session.active_handle().ok_or_else(|| {
             resolve_ui_error(
                 codes::SESSION_NOT_FOUND,
                 ErrorPlatform::Android,
@@ -746,7 +792,7 @@ impl AndroidRuntime {
 
     pub fn tool_call(&self, req: &Value) -> Result<Value, UiError> {
         let g = self.session.read().unwrap_or_else(|e| e.into_inner());
-        let handle = g.as_ref().ok_or_else(|| {
+        let handle = g.active_handle().ok_or_else(|| {
             resolve_ui_error(
                 codes::SESSION_NOT_FOUND,
                 ErrorPlatform::Android,

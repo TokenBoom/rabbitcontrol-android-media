@@ -64,7 +64,8 @@ fn close_active_session_only_preserves_epoch() {
     )
     .expect("init_runtime");
     let my_epoch = rt.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    rt.close_active_session_only(false);
+    let target = rt.session.read().unwrap().disconnect_target();
+    rt.close_active_session_only(false, target);
     assert_eq!(rt.session_epoch.load(Ordering::Acquire), my_epoch);
 
     rt.disconnect_session(false);
@@ -102,7 +103,7 @@ fn apply_and_persist_session_writes_auth_json_and_updates_memory() {
         last_reported_refresh: Mutex::new(String::new()),
         last_lan_device_id: Mutex::new(None),
         lan: RwLock::new(None),
-        session: RwLock::new(None),
+        session: RwLock::new(SessionSlot::default()),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
         host: Mutex::new(HostSlot::default()),
@@ -187,7 +188,7 @@ fn upnp_status_payload_reflects_disabled_and_unconnected_states() {
         last_reported_refresh: Mutex::new(String::new()),
         last_lan_device_id: Mutex::new(None),
         lan: RwLock::new(None),
-        session: RwLock::new(None),
+        session: RwLock::new(SessionSlot::default()),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
         host: Mutex::new(HostSlot::default()),
@@ -269,7 +270,7 @@ pub(super) fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf
         last_reported_refresh: Mutex::new(String::new()),
         last_lan_device_id: Mutex::new(None),
         lan: RwLock::new(None),
-        session: RwLock::new(None),
+        session: RwLock::new(SessionSlot::default()),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
         host: Mutex::new(HostSlot::default()),
