@@ -10,10 +10,17 @@
 //!   an IDR is enqueued, so the decoder never sees a frame whose reference was discarded.
 //! - Each sink is bound to the registry generation it was created in; [`reset`] bumps the
 //!   generation, so callbacks from a session that is still shutting down cannot recreate workers.
+//! - Decoder workers exist only for streams explicitly bound to a surface ([`Registry::entry`],
+//!   via `attach_window`); frames for unbound or already-unbound streams are dropped without
+//!   creating threads or signals.
 //! - Every stream binding owns a liveness flag checked under the signal lock: unbinding purges its
 //!   pending IDR requests/acks and a draining worker can no longer publish into a reused ID.
-//! - Worker threads are joined off the registry lock, so one slow decoder teardown never stalls
-//!   other streams' delivery or signal polling.
+//! - IDR requests remember the newest frame sequence they must recover from; a decoded IDR only
+//!   withdraws a pending request when it is newer than that loss, so a stale request is never sent
+//!   after the picture already recovered and an older ack never hides a newer loss.
+//! - Unbinding only deactivates under the registry lock; worker threads are closed and joined on
+//!   a reaper after the lock is released, so one slow decoder teardown never stalls other
+//!   streams' delivery or signal polling.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,12 +55,37 @@ pub(crate) trait WindowStreamDecoder: Send {
 pub(crate) struct PendingSignals {
     pub idr_requests: Vec<u8>,
     pub idr_decoded: Vec<(u8, u64)>,
+    /// Per pending request: the newest lost/undecodable frame sequence an IDR must follow.
+    loss_seq: HashMap<u8, u64>,
 }
 
 impl PendingSignals {
     fn purge(&mut self, stream_id: u8) {
         self.idr_requests.retain(|id| *id != stream_id);
         self.idr_decoded.retain(|(id, _)| *id != stream_id);
+        self.loss_seq.remove(&stream_id);
+    }
+
+    /// Records that `stream_id` needs an IDR newer than `after_seq`.
+    fn request(&mut self, stream_id: u8, after_seq: u64) {
+        if !self.idr_requests.contains(&stream_id) {
+            self.idr_requests.push(stream_id);
+        }
+        let loss = self.loss_seq.entry(stream_id).or_insert(after_seq);
+        *loss = (*loss).max(after_seq);
+    }
+
+    /// Records a decoded IDR and withdraws the pending request it supersedes.
+    fn ack(&mut self, stream_id: u8, idr_seq: u64) {
+        self.idr_decoded.push((stream_id, idr_seq));
+        if self
+            .loss_seq
+            .get(&stream_id)
+            .is_some_and(|loss| idr_seq > *loss)
+        {
+            self.loss_seq.remove(&stream_id);
+            self.idr_requests.retain(|id| *id != stream_id);
+        }
     }
 }
 
@@ -68,22 +100,25 @@ pub(crate) struct StreamEntry {
 }
 
 impl StreamEntry {
-    /// Detaches this binding: stops signal publishing now and tears the worker down on a reaper
-    /// thread that first waits for the registry lock to be released, so decoder teardown never
-    /// runs while the caller still holds the registry.
-    fn retire(self, pending: &Mutex<PendingSignals>, stream_id: u8) {
-        {
-            let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
-            self.alive.store(false, Ordering::Release);
-            p.purge(stream_id);
-        }
-        let Self { tx, worker, .. } = self;
+    /// Stops this binding from publishing signals and purges what it already queued. Called
+    /// under the registry lock; the worker itself is torn down later by [`teardown`].
+    fn deactivate(&self, pending: &Mutex<PendingSignals>, stream_id: u8) {
+        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.alive.store(false, Ordering::Release);
+        p.purge(stream_id);
+    }
+}
+
+/// Closes retired bindings and joins their workers on a reaper thread. Never called while the
+/// registry lock is held, so a slow decoder teardown cannot stall other streams.
+fn teardown(retired: Vec<(u8, StreamEntry)>) {
+    for (stream_id, entry) in retired {
+        let StreamEntry { tx, worker, .. } = entry;
         // If the reaper cannot be spawned, dropping the closure drops `tx`, so the worker still
         // exits on its own and the dropped handle simply detaches it.
         let _ = std::thread::Builder::new()
             .name(format!("rc-win-reap-{stream_id}"))
             .spawn(move || {
-                drop(registry().lock().unwrap_or_else(|e| e.into_inner()));
                 drop(tx);
                 if let Some(handle) = worker {
                     let _ = handle.join();
@@ -105,6 +140,10 @@ pub(crate) struct Registry {
     pub(crate) pending: Arc<Mutex<PendingSignals>>,
     factory: Arc<DecoderFactory>,
     generation: u64,
+    /// Deactivated bindings awaiting [`teardown`] once the registry lock is released.
+    retired: Vec<(u8, StreamEntry)>,
+    /// Newest frame sequence seen per stream (bound or not), used as the recovery point on bind.
+    last_seq: HashMap<u8, u64>,
 }
 
 impl Registry {
@@ -114,9 +153,12 @@ impl Registry {
             pending: Arc::new(Mutex::new(PendingSignals::default())),
             factory,
             generation: 0,
+            retired: Vec::new(),
+            last_seq: HashMap::new(),
         }
     }
 
+    /// Binds `stream_id` (creating its decoder worker once); frames are only accepted for bound streams.
     pub(crate) fn entry(&mut self, stream_id: u8) -> &mut StreamEntry {
         let pending = Arc::clone(&self.pending);
         let factory = Arc::clone(&self.factory);
@@ -149,10 +191,15 @@ impl Registry {
         if stream_id == 0 {
             return;
         }
+        let seq = frame.frame_seq.0;
+        let last = self.last_seq.entry(stream_id).or_insert(seq);
+        *last = (*last).max(seq);
         let is_idr = frame.is_idr;
-        let entry = self.entry(stream_id);
+        let Some(entry) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
         if entry.awaiting_idr && !is_idr {
-            push_idr_request(&self.pending, stream_id);
+            self.request_idr(stream_id, seq);
             return;
         }
         match entry.tx.try_send(frame) {
@@ -163,18 +210,34 @@ impl Registry {
             }
             Err(TrySendError::Full(_)) => {
                 entry.awaiting_idr = true;
-                push_idr_request(&self.pending, stream_id);
+                self.request_idr(stream_id, seq);
             }
             Err(TrySendError::Disconnected(_)) => {
+                // The worker died; drop the binding. A new bind starts over with a fresh IDR request.
                 self.release(stream_id);
-                push_idr_request(&self.pending, stream_id);
             }
         }
     }
 
+    fn request_idr(&self, stream_id: u8, after_seq: u64) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .request(stream_id, after_seq);
+    }
+
+    /// Asks for an IDR newer than everything seen so far on `stream_id` (used after (re)binding).
+    pub(crate) fn request_fresh_idr(&self, stream_id: u8) {
+        self.request_idr(
+            stream_id,
+            self.last_seq.get(&stream_id).copied().unwrap_or(0),
+        );
+    }
+
     pub(crate) fn release(&mut self, stream_id: u8) {
         if let Some(e) = self.streams.remove(&stream_id) {
-            e.retire(&self.pending, stream_id);
+            e.deactivate(&self.pending, stream_id);
+            self.retired.push((stream_id, e));
         }
     }
 
@@ -184,6 +247,7 @@ impl Registry {
         for id in ids {
             self.release(id);
         }
+        self.last_seq.clear();
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = PendingSignals::default();
     }
 
@@ -196,11 +260,24 @@ impl Registry {
     }
 }
 
-pub(crate) fn push_idr_request(pending: &Mutex<PendingSignals>, stream_id: u8) {
-    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if !p.idr_requests.contains(&stream_id) {
-        p.idr_requests.push(stream_id);
+impl Drop for Registry {
+    fn drop(&mut self) {
+        let mut all = std::mem::take(&mut self.retired);
+        for (id, e) in self.streams.drain() {
+            e.deactivate(&self.pending, id);
+            all.push((id, e));
+        }
+        teardown(all);
     }
+}
+
+/// Requests an IDR for `stream_id` that any later decoded IDR satisfies (test helper).
+#[cfg(test)]
+pub(crate) fn push_idr_request(pending: &Mutex<PendingSignals>, stream_id: u8) {
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .request(stream_id, 0);
 }
 
 fn run_stream_worker(
@@ -222,14 +299,8 @@ fn run_stream_worker(
             break;
         }
         match outcome {
-            WindowDecodeOutcome::Decoded if frame.is_idr => {
-                p.idr_decoded.push((stream_id, frame.frame_seq.0));
-            }
-            WindowDecodeOutcome::NeedKeyframe => {
-                if !p.idr_requests.contains(&stream_id) {
-                    p.idr_requests.push(stream_id);
-                }
-            }
+            WindowDecodeOutcome::Decoded if frame.is_idr => p.ack(stream_id, frame.frame_seq.0),
+            WindowDecodeOutcome::NeedKeyframe => p.request(stream_id, frame.frame_seq.0),
             WindowDecodeOutcome::Decoded
             | WindowDecodeOutcome::Skipped
             | WindowDecodeOutcome::NoSurface => {}
@@ -244,7 +315,13 @@ pub(crate) fn registry() -> &'static Mutex<Registry> {
 }
 
 pub(crate) fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    f(&mut registry().lock().unwrap_or_else(|e| e.into_inner()))
+    let (out, retired) = {
+        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let out = f(&mut guard);
+        (out, std::mem::take(&mut guard.retired))
+    };
+    teardown(retired);
+    out
 }
 
 /// Sink installed on a controller session via `SessionHandle::set_window_frame_sink`; inert once
@@ -291,7 +368,7 @@ pub fn attach_window(stream_id: u8, window: *mut crate::ndk_media::sys::ANativeW
             return;
         }
         r.entry(stream_id).surface.replace(window);
-        push_idr_request(&r.pending, stream_id);
+        r.request_fresh_idr(stream_id);
     });
 }
 

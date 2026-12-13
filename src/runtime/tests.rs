@@ -1046,3 +1046,59 @@ fn only_controller_window_messages_are_forwarded() {
     ));
     assert!(!is_controller_window_msg(&DisplayControlMsg::ListDisplays));
 }
+
+#[test]
+fn recheck_explicit_unknown_privacy_mode_must_be_rejected() {
+    use super::session::parse_privacy_after_unlock;
+    for mode in ["privacy", "black"] {
+        let raw = serde_json::json!({"mode": mode});
+        assert_eq!(
+            parse_privacy_after_unlock(Some(&raw))
+                .unwrap()
+                .unwrap()
+                .mode,
+            mode
+        );
+    }
+    let raw = serde_json::json!({"mode": "typo"});
+    let parsed = parse_privacy_after_unlock(Some(&raw));
+    assert!(parsed.is_err(), "unsupported mode accepted: {parsed:?}");
+    for bad in [
+        serde_json::json!({"mode": ""}),
+        serde_json::json!({"mode": null}),
+        serde_json::json!({"mode": 1}),
+        serde_json::json!({}),
+        serde_json::json!([]),
+        serde_json::json!(true),
+    ] {
+        assert!(
+            parse_privacy_after_unlock(Some(&bad)).is_err(),
+            "accepted {bad}"
+        );
+    }
+}
+
+#[test]
+fn only_window_and_unlock_commands_report_errors_to_kotlin() {
+    for kind in [
+        "window_ctrl",
+        "window_text",
+        "window_cancel_file_drop",
+        "desktop_unlock",
+    ] {
+        assert!(crate::reports_command_errors(kind), "{kind}");
+    }
+    for kind in ["set_watch_only", "terminal_unlock", "request_idr", ""] {
+        assert!(!crate::reports_command_errors(kind), "{kind}");
+    }
+}
+
+#[test]
+fn window_command_errors_never_echo_payloads() {
+    use super::session::{parse_privacy_after_unlock, parse_window_id};
+    let id_err = parse_window_id(&serde_json::json!("secret-window-42")).unwrap_err();
+    assert!(!id_err.contains("secret"));
+    let privacy_err =
+        parse_privacy_after_unlock(Some(&serde_json::json!({"mode": "hunter2"}))).unwrap_err();
+    assert!(!privacy_err.contains("hunter2"));
+}

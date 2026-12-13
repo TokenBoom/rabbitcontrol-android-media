@@ -425,10 +425,25 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendSessionCo
         let Some(raw) = jstr_to_string(&mut env, &command_json) else {
             return;
         };
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            let _ = rt.send_command(&val);
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        if let Err(msg) = rt.send_command(&val) {
+            // Legacy commands keep their fire-and-forget contract; window-mode and unlock commands
+            // surface failures as a structured UiError (messages never echo passwords or payloads).
+            if reports_command_errors(val["type"].as_str().unwrap_or("")) {
+                throw_resolved_ui_error(&mut env, codes::VALIDATION_INVALID_INPUT, Some(msg));
+            }
         }
     });
+}
+
+/// Session commands added with window mode that report failures to Kotlin instead of dropping them.
+pub(crate) fn reports_command_errors(kind: &str) -> bool {
+    matches!(
+        kind,
+        "window_ctrl" | "window_text" | "window_cancel_file_drop" | "desktop_unlock"
+    )
 }
 
 #[no_mangle]

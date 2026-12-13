@@ -38,19 +38,25 @@ pub(super) fn parse_window_id(raw: &Value) -> Result<u32, String> {
     raw.as_u64()
         .and_then(|v| u32::try_from(v).ok())
         .filter(|v| *v != 0)
-        .ok_or_else(|| format!("无效窗口 ID: {raw}"))
+        .ok_or_else(|| "无效窗口 ID，需为 1..=4294967295 的整数".to_string())
 }
 
-/// `privacyAfterUnlock`: absent or `null` means none; anything else must parse or the command fails.
+/// `privacyAfterUnlock`: absent or `null` means none; otherwise it must be an object whose `mode`
+/// is `privacy` or `black`, else the command fails before anything is sent.
 pub(super) fn parse_privacy_after_unlock(
     raw: Option<&Value>,
 ) -> Result<Option<rc_client_core::display_ctrl::DesktopUnlockPrivacyConfig>, String> {
-    match raw {
-        None | Some(Value::Null) => Ok(None),
+    let cfg: rc_client_core::display_ctrl::DesktopUnlockPrivacyConfig = match raw {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) if !v.is_object() => return Err("privacyAfterUnlock 必须是对象".to_string()),
         Some(v) => serde_json::from_value(v.clone())
-            .map(Some)
-            .map_err(|e| format!("无效 privacyAfterUnlock: {e}")),
+            .map_err(|_| "privacyAfterUnlock 缺少有效的 mode 字段".to_string())?,
+    };
+    // The host silently drops unknown modes and would still unlock without privacy.
+    if !matches!(cfg.mode.as_str(), "privacy" | "black") {
+        return Err("privacyAfterUnlock.mode 仅支持 privacy 或 black".to_string());
     }
+    Ok(Some(cfg))
 }
 
 /// Window-mode control messages a controller may send (host → controller replies are rejected).
@@ -293,12 +299,15 @@ impl AndroidRuntime {
                 Some(format!("启动会话线程失败: {err}")),
             )
         })?;
-        handle.set_window_frame_sink(Some(crate::window_media::frame_sink()));
         let install_result = {
             let mut slot = self.session.write().unwrap_or_else(|e| e.into_inner());
             if self.session_epoch.load(Ordering::Acquire) != my_epoch {
                 Err(handle)
             } else {
+                // Window-media generation changes only under the session lock (here and in
+                // close_active_session_only), so a delayed close can never invalidate this sink.
+                crate::window_media::reset();
+                handle.set_window_frame_sink(Some(crate::window_media::frame_sink()));
                 let prev = slot.replace(handle);
                 self.last_session_running.store(true, Ordering::Release);
                 Ok(prev)
@@ -325,13 +334,15 @@ impl AndroidRuntime {
     }
 
     pub(super) fn close_active_session_only(&self, lock_remote: bool) {
-        let old = self
-            .session
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let old = {
+            let mut slot = self.session.write().unwrap_or_else(|e| e.into_inner());
+            let old = slot.take();
+            if old.is_some() {
+                crate::window_media::reset();
+            }
+            old
+        };
         self.last_session_running.store(false, Ordering::Release);
-        crate::window_media::reset();
         if let Some(handle) = old {
             if lock_remote {
                 handle.request_lock_on_disconnect();
@@ -534,7 +545,7 @@ impl AndroidRuntime {
             }
             "window_ctrl" => {
                 let msg: DisplayControlMsg = serde_json::from_value(cmd_json["msg"].clone())
-                    .map_err(|e| format!("无效窗口控制指令: {e}"))?;
+                    .map_err(|_| "无效窗口控制指令".to_string())?;
                 if !is_controller_window_msg(&msg) {
                     return Err("不支持的窗口控制指令".to_string());
                 }
