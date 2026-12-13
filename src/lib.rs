@@ -22,6 +22,7 @@ mod ndk_audio;
 mod ndk_media;
 mod platform_android;
 mod runtime;
+mod window_media;
 
 use ffi_guard::{
     catch_unwind_jboolean, catch_unwind_jbytearray, catch_unwind_jint, catch_unwind_jobject,
@@ -424,10 +425,33 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendSessionCo
         let Some(raw) = jstr_to_string(&mut env, &command_json) else {
             return;
         };
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            let _ = rt.send_command(&val);
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        let kind = val["type"].as_str().unwrap_or("");
+        if let Some((code, detail)) = map_session_command_jni_error(kind, rt.send_command(&val)) {
+            // Legacy commands keep their fire-and-forget contract; window-mode and unlock commands
+            // surface failures as a structured UiError (messages never echo passwords or payloads).
+            throw_resolved_ui_error(&mut env, code, Some(detail));
         }
     });
+}
+
+/// Session commands added with window mode that report failures to Kotlin instead of dropping them.
+pub(crate) fn reports_command_errors(kind: &str) -> bool {
+    matches!(
+        kind,
+        "window_ctrl" | "window_text" | "window_cancel_file_drop" | "desktop_unlock"
+    )
+}
+
+/// Maps a `sendSessionCommand` result to the JNI `UiError` code and detail thrown to Kotlin.
+pub(crate) fn map_session_command_jni_error(
+    kind: &str,
+    result: Result<(), String>,
+) -> Option<(&'static str, String)> {
+    let msg = result.err()?;
+    reports_command_errors(kind).then_some((codes::VALIDATION_INVALID_INPUT, msg))
 }
 
 #[no_mangle]
@@ -552,6 +576,134 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pushImeSilent
             rt.push_ime_silent(s);
         }
     });
+}
+
+/// Window-mode input kinds for `Core.sendWindowInput` (`a`/`b`/`c` meaning per kind).
+const WINDOW_INPUT_MOVE: jint = 1;
+const WINDOW_INPUT_BUTTON: jint = 2;
+const WINDOW_INPUT_WHEEL: jint = 3;
+const WINDOW_INPUT_KEY: jint = 4;
+
+pub(crate) fn decode_window_input(kind: jint, a: jint, b: jint, c: jint) -> Option<InputEvent> {
+    match kind {
+        WINDOW_INPUT_MOVE => Some(InputEvent::MouseMove {
+            x: u16::try_from(a).ok()?,
+            y: u16::try_from(b).ok()?,
+        }),
+        WINDOW_INPUT_BUTTON => Some(InputEvent::MouseButton {
+            button: runtime::decode_mouse_button(a)?,
+            pressed: b != 0,
+        }),
+        WINDOW_INPUT_WHEEL => {
+            let delta = a.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            (delta != 0).then_some(InputEvent::MouseWheel {
+                delta,
+                horizontal: b != 0,
+            })
+        }
+        WINDOW_INPUT_KEY => Some(InputEvent::Key {
+            scancode: u16::try_from(a).ok()?,
+            pressed: b != 0,
+            modifiers: u8::try_from(c & 0xFF).ok()?,
+        }),
+        _ => None,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendWindowInput(
+    _: JNIEnv,
+    _: JObject,
+    window_id: jint,
+    kind: jint,
+    a: jint,
+    b: jint,
+    c: jint,
+) {
+    catch_unwind_void(|| {
+        let (Some(rt), Ok(wid)) = (runtime::global_runtime(), u32::try_from(window_id)) else {
+            return;
+        };
+        if wid == 0 {
+            return;
+        }
+        if let Some(ev) = decode_window_input(kind, a, b, c) {
+            rt.send_window_input_event(wid, ev);
+        }
+    });
+}
+
+/// Binds the Kotlin `Surface` that renders window stream `stream_id` (null unbinds and stops its decoder).
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_attachWindowSurface(
+    mut env: JNIEnv,
+    _: JObject,
+    stream_id: jint,
+    surface: JObject,
+) {
+    catch_unwind_void(|| {
+        let is_null = surface.is_null();
+        #[cfg(target_os = "android")]
+        {
+            window_media::attach_window_surface(stream_id, is_null, || {
+                ndk_media::window_from_surface(&mut env, &surface)
+                    .map(window_media::WindowSurface::Native)
+            });
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = &mut env;
+            window_media::attach_window_surface(stream_id, is_null, || None);
+        }
+    });
+}
+
+/// Starts dragging a local file into remote window `window_id` at window point `(x, y)`;
+/// returns `{"blobId": n}` or throws a structured `UiError`.
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_startWindowFileDrop(
+    mut env: JNIEnv,
+    _: JObject,
+    window_id: jint,
+    x: jint,
+    y: jint,
+    path: JString,
+    file_name: JString,
+) -> jstring {
+    catch_unwind_jstring(&mut env, true, |env| {
+        let Some(rt) = runtime::global_runtime() else {
+            throw_resolved_ui_error(env, codes::SERVICE_RUNTIME_NOT_INITIALIZED, None);
+            return ptr::null_mut();
+        };
+        let raw_path = jstr_to_string(env, &path);
+        let raw_name = if file_name.is_null() {
+            None
+        } else {
+            jstr_to_string(env, &file_name)
+        };
+        match runtime::window_drop::start_window_file_drop_json(
+            window_id,
+            x,
+            y,
+            raw_path,
+            raw_name,
+            |args| {
+                rt.start_window_file_drop(
+                    args.window_id,
+                    args.x,
+                    args.y,
+                    args.source_path,
+                    args.override_filename,
+                )
+            },
+        ) {
+            Ok(payload) => string_to_jstr(env, &payload),
+            Err(err) => {
+                throw_resolved_ui_error(env, err.code, Some(err.detail));
+                ptr::null_mut()
+            }
+        }
+    })
 }
 
 #[no_mangle]

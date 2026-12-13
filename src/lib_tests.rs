@@ -186,3 +186,153 @@ fn host_encoder_diagnostics_json_exposes_expected_camel_case_schema() {
 
     host_android::reset_host_queues();
 }
+
+#[test]
+fn decodes_window_input_kinds() {
+    use super::decode_window_input;
+    assert_eq!(
+        decode_window_input(1, 100, 65535, 0),
+        Some(InputEvent::MouseMove { x: 100, y: 65535 })
+    );
+    assert_eq!(decode_window_input(1, -1, 5, 0), None);
+    assert_eq!(
+        decode_window_input(2, 0, 1, 0),
+        Some(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true
+        })
+    );
+    assert_eq!(
+        decode_window_input(3, -40000, 1, 0),
+        Some(InputEvent::MouseWheel {
+            delta: i16::MIN,
+            horizontal: true
+        })
+    );
+    assert_eq!(decode_window_input(3, 0, 0, 0), None);
+    assert_eq!(
+        decode_window_input(4, 0x1E, 0, 0x102),
+        Some(InputEvent::Key {
+            scancode: 0x1E,
+            pressed: false,
+            modifiers: 0x02
+        })
+    );
+    assert_eq!(decode_window_input(9, 0, 0, 0), None);
+}
+
+#[test]
+fn window_drop_jni_start_keeps_sensitive_values_out_of_ui_errors() {
+    let mut invalid_calls = 0usize;
+    for bad_id in [i32::MIN, -1, 0] {
+        let err = runtime::window_drop::start_window_file_drop_json(
+            bad_id,
+            5,
+            6,
+            Some("/data/user/0/secret/hunter2.txt".to_string()),
+            Some("secret-name.txt".to_string()),
+            |_| {
+                invalid_calls += 1;
+                Ok(1)
+            },
+        )
+        .expect_err("non-positive jint must be rejected before calling session");
+        assert_eq!(err.code, codes::VALIDATION_INVALID_INPUT);
+        let ui_err = resolve_ui_error(
+            err.code,
+            ErrorPlatform::Android,
+            &[],
+            None,
+            Some(err.detail),
+        );
+        let serialized = serde_json::to_string(&ui_err).unwrap();
+        assert_eq!(ui_err.code, codes::VALIDATION_INVALID_INPUT);
+        assert!(!serialized.contains("/data/user/0"));
+        assert!(!serialized.contains("hunter2"));
+        assert!(!serialized.contains("secret-name"));
+    }
+    assert_eq!(invalid_calls, 0);
+}
+
+#[test]
+fn window_drop_jni_cancel_maps_error_channel_and_preserves_legacy_commands() {
+    const HIGH_BIT_BLOB_ID: u64 = (1u64 << 63) + 1;
+
+    let valid_cmd = json!({
+        "type": "window_cancel_file_drop",
+        "blobId": HIGH_BIT_BLOB_ID,
+    });
+
+    let mut ok_calls = 0usize;
+    let ok_res = runtime::window_drop::cancel_window_file_drop(&valid_cmd, |id| {
+        ok_calls += 1;
+        assert_eq!(id, HIGH_BIT_BLOB_ID);
+        true
+    });
+    assert_eq!(ok_calls, 1);
+    assert_eq!(
+        map_session_command_jni_error("window_cancel_file_drop", ok_res),
+        None
+    );
+
+    let mut false_calls = 0usize;
+    let false_res = runtime::window_drop::cancel_window_file_drop(&valid_cmd, |id| {
+        false_calls += 1;
+        assert_eq!(id, HIGH_BIT_BLOB_ID);
+        false
+    });
+    assert_eq!(false_calls, 1);
+    let (code, detail) = map_session_command_jni_error("window_cancel_file_drop", false_res)
+        .expect("unconfirmed cancel must be surfaced through JNI error channel");
+    assert_eq!(code, codes::VALIDATION_INVALID_INPUT);
+    assert_eq!(detail, runtime::window_drop::CANCEL_UNCONFIRMED_MSG);
+    let ui_err = resolve_ui_error(code, ErrorPlatform::Android, &[], None, Some(detail));
+    assert_eq!(ui_err.code, codes::VALIDATION_INVALID_INPUT);
+    assert_eq!(
+        ui_err.detail.as_deref(),
+        Some(runtime::window_drop::CANCEL_UNCONFIRMED_MSG)
+    );
+
+    let mut bad_calls = 0usize;
+    let bad_cmd = json!({
+        "type": "window_cancel_file_drop",
+        "blobId": "not-an-int",
+        "password": "hunter2",
+    });
+    let bad_res = runtime::window_drop::cancel_window_file_drop(&bad_cmd, |_| {
+        bad_calls += 1;
+        true
+    });
+    assert_eq!(bad_calls, 0);
+    let (bad_code, bad_detail) = map_session_command_jni_error("window_cancel_file_drop", bad_res)
+        .expect("invalid blobId must surface through JNI error channel");
+    assert_eq!(bad_code, codes::VALIDATION_INVALID_INPUT);
+    let bad_ui = resolve_ui_error(
+        bad_code,
+        ErrorPlatform::Android,
+        &[],
+        None,
+        Some(bad_detail),
+    );
+    let bad_json = serde_json::to_string(&bad_ui).unwrap();
+    assert!(!bad_json.contains("not-an-int"));
+    assert!(!bad_json.contains("hunter2"));
+
+    let no_session = Err("当前无活动会话".to_string());
+    assert_eq!(
+        map_session_command_jni_error("window_cancel_file_drop", no_session),
+        Some((
+            codes::VALIDATION_INVALID_INPUT,
+            "当前无活动会话".to_string()
+        ))
+    );
+
+    // Non-window legacy commands keep their fire-and-forget JNI contract.
+    for legacy in ["set_watch_only", "request_idr", "terminal_unlock"] {
+        assert_eq!(
+            map_session_command_jni_error(legacy, Err("当前无活动会话".to_string())),
+            None,
+            "{legacy}"
+        );
+    }
+}

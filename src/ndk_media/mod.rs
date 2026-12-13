@@ -3,7 +3,7 @@
 //! with a dedicated low-latency output-drain worker thread.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rc_capture::FrameTexture;
 use rc_decode::{DecodeOutput, DecodedFrame, Decoder};
@@ -75,12 +75,60 @@ static DIAG_CODEC_NAME: OnceLock<Mutex<String>> = OnceLock::new();
 static DIAG_HARDWARE: AtomicBool = AtomicBool::new(false);
 static DIAG_LOW_LATENCY: AtomicBool = AtomicBool::new(false);
 static DIAG_DECODED: AtomicU64 = AtomicU64::new(0);
-pub(super) static DIAG_RENDERED: AtomicU64 = AtomicU64::new(0);
-pub(super) static DIAG_DROPPED: AtomicU64 = AtomicU64::new(0);
+static DIAG_RENDERED: AtomicU64 = AtomicU64::new(0);
+static DIAG_DROPPED: AtomicU64 = AtomicU64::new(0);
 static FIRST_FRAME_REPORTED: AtomicBool = AtomicBool::new(false);
 static FORCE_KEYFRAME: AtomicBool = AtomicBool::new(false);
 static PREFER_HARDWARE_DECODE: AtomicBool = AtomicBool::new(true);
 static DECODE_PREF_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Frame counters for one decoder: the desktop stream feeds the global HUD diagnostics while
+/// single-app window streams keep private counters so they never skew the desktop numbers.
+#[derive(Clone)]
+pub(crate) enum DecoderCounters {
+    Main,
+    Window(Arc<WindowDecoderCounters>),
+}
+
+#[derive(Default)]
+pub(crate) struct WindowDecoderCounters {
+    pub decoded: AtomicU64,
+    pub rendered: AtomicU64,
+    pub dropped: AtomicU64,
+}
+
+impl DecoderCounters {
+    fn cells(&self) -> (&AtomicU64, &AtomicU64, &AtomicU64) {
+        match self {
+            Self::Main => (&DIAG_DECODED, &DIAG_RENDERED, &DIAG_DROPPED),
+            Self::Window(c) => (&c.decoded, &c.rendered, &c.dropped),
+        }
+    }
+
+    pub(crate) fn add_decoded(&self) {
+        self.cells().0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_rendered(&self) {
+        self.cells().1.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn add_dropped(&self, n: u64) {
+        self.cells().2.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn decoded(&self) -> u64 {
+        self.cells().0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn rendered(&self) -> u64 {
+        self.cells().1.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn dropped(&self) -> u64 {
+        self.cells().2.load(Ordering::Relaxed)
+    }
+}
 
 pub fn prefer_hardware_decode() -> bool {
     PREFER_HARDWARE_DECODE.load(Ordering::Acquire)
@@ -605,6 +653,105 @@ pub fn has_attached_surface() -> bool {
         != 0
 }
 
+/// Single-owner RAII wrapper around an acquired `ANativeWindow` reference.
+/// Dropping releases the reference via `ANativeWindow_release` if non-null.
+#[cfg(target_os = "android")]
+pub(crate) struct AcquiredWindow(*mut sys::ANativeWindow);
+
+#[cfg(target_os = "android")]
+// SAFETY: this owns exactly one NDK reference. Moving it transfers ownership,
+// and the recipient can release it independently of the acquiring JNI thread.
+unsafe impl Send for AcquiredWindow {}
+
+#[cfg(target_os = "android")]
+impl AcquiredWindow {
+    fn from_raw(ptr: *mut sys::ANativeWindow) -> Option<Self> {
+        (!ptr.is_null()).then_some(Self(ptr))
+    }
+
+    fn into_raw(self) -> *mut sys::ANativeWindow {
+        let ptr = self.0;
+        std::mem::forget(self);
+        ptr
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for AcquiredWindow {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                sys::ANativeWindow_release(self.0);
+            }
+        }
+    }
+}
+
+/// Output surface for one single-app window stream (`stream_id` 1..=255).
+#[cfg(target_os = "android")]
+pub(crate) struct WindowSurfaceCell {
+    state: Mutex<SurfaceState>,
+}
+
+#[cfg(target_os = "android")]
+impl WindowSurfaceCell {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(SurfaceState {
+                window: 0,
+                generation: 0,
+            }),
+        }
+    }
+
+    /// Replaces the bound window (`None` detaches) while holding the cell lock only to swap
+    /// pointers and increment the generation; returns any previous owned reference so the caller
+    /// releases it outside all locks.
+    #[must_use]
+    pub(crate) fn replace(&self, win: Option<AcquiredWindow>) -> Option<AcquiredWindow> {
+        let next = win.map_or(0usize, |w| w.into_raw() as usize);
+        let prev = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let old = st.window;
+            st.window = next;
+            st.generation = st.generation.wrapping_add(1);
+            old
+        };
+        AcquiredWindow::from_raw(prev as *mut sys::ANativeWindow)
+    }
+
+    pub(crate) fn has_window(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).window != 0
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for WindowSurfaceCell {
+    fn drop(&mut self) {
+        drop(self.replace(None));
+    }
+}
+
+#[cfg(target_os = "android")]
+unsafe impl Send for WindowSurfaceCell {}
+#[cfg(target_os = "android")]
+unsafe impl Sync for WindowSurfaceCell {}
+
+#[cfg(target_os = "android")]
+pub(crate) fn window_from_surface(
+    env: &mut jni::JNIEnv,
+    surface: &jni::objects::JObject,
+) -> Option<AcquiredWindow> {
+    let ptr = unsafe { sys::ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) };
+    AcquiredWindow::from_raw(ptr)
+}
+
+#[cfg(target_os = "android")]
+enum DecoderTarget {
+    Main,
+    Window(Arc<WindowSurfaceCell>),
+}
+
 #[cfg(not(target_os = "android"))]
 pub fn detach_surface() {}
 
@@ -623,6 +770,8 @@ use stream::{CodecOutputDrainer, DecoderStreamState};
 #[cfg(target_os = "android")]
 pub struct AndroidSurfaceDecoder {
     stream: DecoderStreamState,
+    target: DecoderTarget,
+    counters: DecoderCounters,
     codec: *mut sys::AMediaCodec,
     drainer: Option<CodecOutputDrainer>,
     active_generation: u64,
@@ -639,8 +788,43 @@ unsafe impl Send for AndroidSurfaceDecoder {}
 impl AndroidSurfaceDecoder {
     pub fn new(width: u32, height: u32, codec_kind: Codec) -> Self {
         set_diag_stream_codec(codec_kind.as_str());
+        Self::with_target(
+            width,
+            height,
+            codec_kind,
+            DecoderTarget::Main,
+            DecoderCounters::Main,
+        )
+    }
+
+    /// Decoder for a single-app window stream rendering onto its own surface with private counters.
+    pub(crate) fn new_for_window(
+        width: u32,
+        height: u32,
+        codec_kind: Codec,
+        surface: Arc<WindowSurfaceCell>,
+        counters: Arc<WindowDecoderCounters>,
+    ) -> Self {
+        Self::with_target(
+            width,
+            height,
+            codec_kind,
+            DecoderTarget::Window(surface),
+            DecoderCounters::Window(counters),
+        )
+    }
+
+    fn with_target(
+        width: u32,
+        height: u32,
+        codec_kind: Codec,
+        target: DecoderTarget,
+        counters: DecoderCounters,
+    ) -> Self {
         Self {
             stream: DecoderStreamState::new(width, height, codec_kind),
+            target,
+            counters,
             codec: std::ptr::null_mut(),
             drainer: None,
             active_generation: 0,
@@ -828,14 +1012,16 @@ impl AndroidSurfaceDecoder {
                 };
 
                 self.codec = codec;
-                self.drainer = Some(CodecOutputDrainer::spawn(codec));
+                self.drainer = Some(CodecOutputDrainer::spawn(codec, self.counters.clone()));
                 self.active_pref_gen = DECODE_PREF_GEN.load(Ordering::Acquire);
-                set_diag_codec(
-                    self.stream.codec_kind.as_str(),
-                    actual_name,
-                    cand.hardware,
-                    low_lat,
-                );
+                if matches!(self.target, DecoderTarget::Main) {
+                    set_diag_codec(
+                        self.stream.codec_kind.as_str(),
+                        actual_name,
+                        cand.hardware,
+                        low_lat,
+                    );
+                }
                 return Ok(());
             }
         }
@@ -867,20 +1053,6 @@ impl Drop for AndroidSurfaceDecoder {
 }
 
 #[cfg(target_os = "android")]
-struct AcquiredWindow(*mut sys::ANativeWindow);
-
-#[cfg(target_os = "android")]
-impl Drop for AcquiredWindow {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                sys::ANativeWindow_release(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "android")]
 impl Decoder for AndroidSurfaceDecoder {
     fn decode(
         &mut self,
@@ -903,12 +1075,16 @@ impl Decoder for AndroidSurfaceDecoder {
         let hevc_csd0 = parsed.hevc_csd0;
         let csd_changed = parsed.csd_changed;
 
-        if FORCE_KEYFRAME.swap(false, Ordering::AcqRel) {
+        let is_main = matches!(self.target, DecoderTarget::Main);
+        if is_main && FORCE_KEYFRAME.swap(false, Ordering::AcqRel) {
             self.needs_keyframe = true;
         }
 
         let (window_guard, generation) = {
-            let slot = surface_slot().lock().unwrap_or_else(|e| e.into_inner());
+            let slot = match &self.target {
+                DecoderTarget::Main => surface_slot().lock().unwrap_or_else(|e| e.into_inner()),
+                DecoderTarget::Window(cell) => cell.state.lock().unwrap_or_else(|e| e.into_inner()),
+            };
             let ptr = slot.window as *mut sys::ANativeWindow;
             if !ptr.is_null() {
                 unsafe {
@@ -967,7 +1143,9 @@ impl Decoder for AndroidSurfaceDecoder {
     }
 
     fn needs_keyframe(&self) -> bool {
-        self.needs_keyframe || FORCE_KEYFRAME.load(Ordering::Acquire)
+        self.needs_keyframe
+            || (matches!(self.target, DecoderTarget::Main)
+                && FORCE_KEYFRAME.load(Ordering::Acquire))
     }
 
     fn flush(&mut self) -> Result<()> {

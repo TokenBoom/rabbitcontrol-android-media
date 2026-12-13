@@ -15,7 +15,7 @@ use rc_client_core::net_iface::{
 use rc_client_core::server_config::ServerConfig;
 
 use super::{
-    collect_signal_lan_addrs, normalize_external_lan_addr, AndroidRuntime, HostSlot,
+    collect_signal_lan_addrs, normalize_external_lan_addr, AndroidRuntime, HostSlot, SessionSlot,
     StartHostRequest, GLOBAL_TEST_LOCK,
 };
 use crate::platform_android::{
@@ -70,7 +70,7 @@ fn build_isolated_ipv6_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
         last_reported_refresh: Mutex::new(String::new()),
         last_lan_device_id: Mutex::new(None),
         lan: RwLock::new(None),
-        session: RwLock::new(None),
+        session: RwLock::new(SessionSlot::default()),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
         host: Mutex::new(HostSlot::default()),

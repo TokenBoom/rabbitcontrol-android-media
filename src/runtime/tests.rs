@@ -64,7 +64,8 @@ fn close_active_session_only_preserves_epoch() {
     )
     .expect("init_runtime");
     let my_epoch = rt.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    rt.close_active_session_only(false);
+    let target = rt.session.read().unwrap().disconnect_target();
+    rt.close_active_session_only(false, target);
     assert_eq!(rt.session_epoch.load(Ordering::Acquire), my_epoch);
 
     rt.disconnect_session(false);
@@ -102,7 +103,7 @@ fn apply_and_persist_session_writes_auth_json_and_updates_memory() {
         last_reported_refresh: Mutex::new(String::new()),
         last_lan_device_id: Mutex::new(None),
         lan: RwLock::new(None),
-        session: RwLock::new(None),
+        session: RwLock::new(SessionSlot::default()),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
         host: Mutex::new(HostSlot::default()),
@@ -187,7 +188,7 @@ fn upnp_status_payload_reflects_disabled_and_unconnected_states() {
         last_reported_refresh: Mutex::new(String::new()),
         last_lan_device_id: Mutex::new(None),
         lan: RwLock::new(None),
-        session: RwLock::new(None),
+        session: RwLock::new(SessionSlot::default()),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
         host: Mutex::new(HostSlot::default()),
@@ -240,7 +241,7 @@ fn resolve_connection_mode_and_relay_maps_modes_and_skips_lan_for_relay() {
     );
 }
 
-fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
+pub(super) fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
     let temp_dir = std::env::temp_dir().join(format!(
         "rc-android-{tag}-{}",
         std::time::SystemTime::now()
@@ -269,7 +270,7 @@ fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
         last_reported_refresh: Mutex::new(String::new()),
         last_lan_device_id: Mutex::new(None),
         lan: RwLock::new(None),
-        session: RwLock::new(None),
+        session: RwLock::new(SessionSlot::default()),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
         host: Mutex::new(HostSlot::default()),
@@ -998,4 +999,107 @@ fn external_lan_peer_injection_and_multi_addr_lookup_roundtrip() {
     rt.remove_external_lan_peer(0xf001_0002_0003_0005);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn window_command_ids_reject_zero_overflow_and_non_integers() {
+    use super::session::parse_window_id;
+    assert_eq!(parse_window_id(&serde_json::json!(42)), Ok(42));
+    assert_eq!(parse_window_id(&serde_json::json!(u32::MAX)), Ok(u32::MAX));
+    assert!(parse_window_id(&serde_json::json!(0)).is_err());
+    assert!(parse_window_id(&serde_json::json!(u64::from(u32::MAX) + 1)).is_err());
+    assert!(parse_window_id(&serde_json::json!(-1)).is_err());
+    assert!(parse_window_id(&serde_json::json!("42")).is_err());
+    assert!(parse_window_id(&serde_json::Value::Null).is_err());
+}
+
+#[test]
+fn privacy_after_unlock_rejects_explicit_invalid_values() {
+    use super::session::parse_privacy_after_unlock;
+    assert_eq!(parse_privacy_after_unlock(None), Ok(None));
+    assert_eq!(
+        parse_privacy_after_unlock(Some(&serde_json::Value::Null)),
+        Ok(None)
+    );
+    let ok = parse_privacy_after_unlock(Some(
+        &serde_json::json!({"mode": "privacy", "preset": "preset-2"}),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(ok.mode, "privacy");
+    assert_eq!(ok.preset, "preset-2");
+    assert!(parse_privacy_after_unlock(Some(&serde_json::json!("privacy"))).is_err());
+    assert!(parse_privacy_after_unlock(Some(&serde_json::json!({"preset": "preset-1"}))).is_err());
+}
+
+#[test]
+fn only_controller_window_messages_are_forwarded() {
+    use super::session::is_controller_window_msg;
+    use rc_client_core::display_ctrl::DisplayControlMsg;
+    assert!(is_controller_window_msg(
+        &DisplayControlMsg::WindowListAppsReq
+    ));
+    assert!(is_controller_window_msg(
+        &DisplayControlMsg::WindowFocusReq { window_id: 7 }
+    ));
+    assert!(!is_controller_window_msg(
+        &DisplayControlMsg::WindowListAppsResp { apps: vec![] }
+    ));
+    assert!(!is_controller_window_msg(&DisplayControlMsg::ListDisplays));
+}
+
+#[test]
+fn recheck_explicit_unknown_privacy_mode_must_be_rejected() {
+    use super::session::parse_privacy_after_unlock;
+    for mode in ["privacy", "black"] {
+        let raw = serde_json::json!({"mode": mode});
+        assert_eq!(
+            parse_privacy_after_unlock(Some(&raw))
+                .unwrap()
+                .unwrap()
+                .mode,
+            mode
+        );
+    }
+    let raw = serde_json::json!({"mode": "typo"});
+    let parsed = parse_privacy_after_unlock(Some(&raw));
+    assert!(parsed.is_err(), "unsupported mode accepted: {parsed:?}");
+    for bad in [
+        serde_json::json!({"mode": ""}),
+        serde_json::json!({"mode": null}),
+        serde_json::json!({"mode": 1}),
+        serde_json::json!({}),
+        serde_json::json!([]),
+        serde_json::json!(true),
+    ] {
+        assert!(
+            parse_privacy_after_unlock(Some(&bad)).is_err(),
+            "accepted {bad}"
+        );
+    }
+}
+
+#[test]
+fn only_window_and_unlock_commands_report_errors_to_kotlin() {
+    for kind in [
+        "window_ctrl",
+        "window_text",
+        "window_cancel_file_drop",
+        "desktop_unlock",
+    ] {
+        assert!(crate::reports_command_errors(kind), "{kind}");
+    }
+    for kind in ["set_watch_only", "terminal_unlock", "request_idr", ""] {
+        assert!(!crate::reports_command_errors(kind), "{kind}");
+    }
+}
+
+#[test]
+fn window_command_errors_never_echo_payloads() {
+    use super::session::{parse_privacy_after_unlock, parse_window_id};
+    let id_err = parse_window_id(&serde_json::json!("secret-window-42")).unwrap_err();
+    assert!(!id_err.contains("secret"));
+    let privacy_err =
+        parse_privacy_after_unlock(Some(&serde_json::json!({"mode": "hunter2"}))).unwrap_err();
+    assert!(!privacy_err.contains("hunter2"));
 }

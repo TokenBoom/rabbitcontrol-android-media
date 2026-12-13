@@ -25,7 +25,7 @@ use rc_client_core::lan_discovery::{
 };
 use rc_client_core::proxy::{set_global_proxy_config, ProxyConfig};
 use rc_client_core::server_config::{ServerConfig, ServerConnectionState, ServerStatusSnapshot};
-use rc_client_core::session_bridge::{SessionHandle, SessionMtlsBundle};
+use rc_client_core::session_bridge::SessionMtlsBundle;
 use rc_client_core::signal_client::{
     DeviceStatusEvent, DeviceWolCapabilityEvent, SignalClientHandle, SignalClientOptions,
     TokenProvider, TokenRefresher,
@@ -124,7 +124,7 @@ pub struct AndroidRuntime {
     pub(super) last_reported_refresh: Mutex<String>,
     pub(super) last_lan_device_id: Mutex<Option<String>>,
     pub(super) lan: RwLock<Option<LanDiscoveryHandle>>,
-    pub(super) session: RwLock<Option<SessionHandle>>,
+    session: RwLock<SessionSlot>,
     pub(super) last_session_running: AtomicBool,
     pub(super) session_epoch: AtomicU64,
     pub(super) host: Mutex<HostSlot>,
@@ -313,7 +313,7 @@ pub(super) fn build_android_runtime(
         last_reported_refresh: Mutex::new(String::new()),
         last_lan_device_id: Mutex::new(None),
         lan: RwLock::new(Some(lan)),
-        session: RwLock::new(None),
+        session: RwLock::new(SessionSlot::default()),
         last_session_running: AtomicBool::new(false),
         session_epoch: AtomicU64::new(0),
         host: Mutex::new(HostSlot::default()),
@@ -507,8 +507,11 @@ pub(crate) fn collect_signal_lan_addrs(preferred: &[SocketAddr]) -> Vec<String> 
     out
 }
 
+mod active_session;
 mod host;
 mod session;
+pub(crate) mod window_drop;
+use active_session::SessionSlot;
 pub use session::decode_mouse_button;
 #[cfg(test)]
 mod debug_log_tests;
