@@ -653,6 +653,40 @@ pub fn has_attached_surface() -> bool {
         != 0
 }
 
+/// Single-owner RAII wrapper around an acquired `ANativeWindow` reference.
+/// Dropping releases the reference via `ANativeWindow_release` if non-null.
+#[cfg(target_os = "android")]
+pub(crate) struct AcquiredWindow(*mut sys::ANativeWindow);
+
+#[cfg(target_os = "android")]
+// SAFETY: this owns exactly one NDK reference. Moving it transfers ownership,
+// and the recipient can release it independently of the acquiring JNI thread.
+unsafe impl Send for AcquiredWindow {}
+
+#[cfg(target_os = "android")]
+impl AcquiredWindow {
+    fn from_raw(ptr: *mut sys::ANativeWindow) -> Option<Self> {
+        (!ptr.is_null()).then_some(Self(ptr))
+    }
+
+    fn into_raw(self) -> *mut sys::ANativeWindow {
+        let ptr = self.0;
+        std::mem::forget(self);
+        ptr
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for AcquiredWindow {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                sys::ANativeWindow_release(self.0);
+            }
+        }
+    }
+}
+
 /// Output surface for one single-app window stream (`stream_id` 1..=255).
 #[cfg(target_os = "android")]
 pub(crate) struct WindowSurfaceCell {
@@ -670,16 +704,20 @@ impl WindowSurfaceCell {
         }
     }
 
-    /// Replaces the bound window (null detaches); takes ownership of one `ANativeWindow` reference.
-    pub(crate) fn replace(&self, win: *mut sys::ANativeWindow) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.window != 0 {
-            unsafe {
-                sys::ANativeWindow_release(st.window as *mut sys::ANativeWindow);
-            }
-        }
-        st.window = win as usize;
-        st.generation = st.generation.wrapping_add(1);
+    /// Replaces the bound window (`None` detaches) while holding the cell lock only to swap
+    /// pointers and increment the generation; returns any previous owned reference so the caller
+    /// releases it outside all locks.
+    #[must_use]
+    pub(crate) fn replace(&self, win: Option<AcquiredWindow>) -> Option<AcquiredWindow> {
+        let next = win.map_or(0usize, |w| w.into_raw() as usize);
+        let prev = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let old = st.window;
+            st.window = next;
+            st.generation = st.generation.wrapping_add(1);
+            old
+        };
+        AcquiredWindow::from_raw(prev as *mut sys::ANativeWindow)
     }
 
     pub(crate) fn has_window(&self) -> bool {
@@ -690,7 +728,7 @@ impl WindowSurfaceCell {
 #[cfg(target_os = "android")]
 impl Drop for WindowSurfaceCell {
     fn drop(&mut self) {
-        self.replace(std::ptr::null_mut());
+        drop(self.replace(None));
     }
 }
 
@@ -703,8 +741,9 @@ unsafe impl Sync for WindowSurfaceCell {}
 pub(crate) fn window_from_surface(
     env: &mut jni::JNIEnv,
     surface: &jni::objects::JObject,
-) -> *mut sys::ANativeWindow {
-    unsafe { sys::ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) }
+) -> Option<AcquiredWindow> {
+    let ptr = unsafe { sys::ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) };
+    AcquiredWindow::from_raw(ptr)
 }
 
 #[cfg(target_os = "android")]
@@ -1010,20 +1049,6 @@ impl AndroidSurfaceDecoder {
 impl Drop for AndroidSurfaceDecoder {
     fn drop(&mut self) {
         self.release_codec();
-    }
-}
-
-#[cfg(target_os = "android")]
-struct AcquiredWindow(*mut sys::ANativeWindow);
-
-#[cfg(target_os = "android")]
-impl Drop for AcquiredWindow {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                sys::ANativeWindow_release(self.0);
-            }
-        }
     }
 }
 

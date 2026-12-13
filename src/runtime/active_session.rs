@@ -490,7 +490,7 @@ fn finish_detached_close<H: ManagedSession>(
     }
 }
 
-pub(super) fn close_slot<H, OnDetach>(
+pub(super) fn close_slot<H, OnDetach, Cleanup>(
     slot: &RwLock<SessionSlot<H>>,
     condition: CloseCondition<'_>,
     lock_remote: bool,
@@ -499,8 +499,11 @@ pub(super) fn close_slot<H, OnDetach>(
 ) -> CloseSlotResult
 where
     H: ManagedSession,
-    OnDetach: FnOnce(),
+    OnDetach: FnOnce() -> Cleanup,
 {
+    // Only detach registry state under the slot lock. Native resource cleanup
+    // returned by the callback may block, so drop it after releasing the lock.
+    let mut cleanup = None;
     let detached = {
         let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
         let matches = match condition {
@@ -510,8 +513,9 @@ where
         if !matches {
             return CloseSlotResult::Superseded;
         }
-        detach_for_close_locked(&mut guard, on_detach_active)
+        detach_for_close_locked(&mut guard, || cleanup = Some(on_detach_active()))
     };
+    drop(cleanup);
 
     match detached {
         DetachLocked::Idle => CloseSlotResult::Idle,
@@ -532,7 +536,7 @@ where
     }
 }
 
-pub(super) fn prepare_for_open<H, OnDetach>(
+pub(super) fn prepare_for_open<H, OnDetach, Cleanup>(
     slot: &RwLock<SessionSlot<H>>,
     epoch: &AtomicU64,
     expected_epoch: u64,
@@ -541,7 +545,7 @@ pub(super) fn prepare_for_open<H, OnDetach>(
 ) -> OpenPrepOutcome
 where
     H: ManagedSession,
-    OnDetach: FnOnce(),
+    OnDetach: FnOnce() -> Cleanup,
 {
     match close_slot(
         slot,
@@ -565,7 +569,7 @@ where
     }
 }
 
-pub(super) fn install_session<H, OnDetach, OnInstall>(
+pub(super) fn install_session<H, OnDetach, OnInstall, Cleanup, OnInstallCleanup>(
     slot: &RwLock<SessionSlot<H>>,
     epoch: &AtomicU64,
     expected_epoch: u64,
@@ -576,24 +580,28 @@ pub(super) fn install_session<H, OnDetach, OnInstall>(
 ) -> InstallOutcome
 where
     H: ManagedSession,
-    OnDetach: FnMut(),
-    OnInstall: FnOnce(&H),
+    OnDetach: FnMut() -> Cleanup,
+    OnInstall: FnOnce(&H) -> OnInstallCleanup,
 {
     // Keep the uninstalled handle local until we can publish it under the epoch check.
     // No handle may be joined while holding the slot lock.
     let failure = loop {
+        let mut cleanup = None;
         let detached = {
             let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
             if epoch.load(Ordering::Acquire) != expected_epoch {
                 break InstallOutcome::Cancelled;
             }
             if matches!(*guard, SessionSlot::Idle) {
-                on_install(&handle);
+                let retired = on_install(&handle);
                 *guard = SessionSlot::Active(ActiveSession::new(handle));
+                drop(guard);
+                drop(retired);
                 return InstallOutcome::Installed;
             }
-            detach_for_close_locked(&mut guard, &mut on_detach_active)
+            detach_for_close_locked(&mut guard, || cleanup = Some(on_detach_active()))
         };
+        drop(cleanup);
         let DetachLocked::Detached {
             old,
             token,

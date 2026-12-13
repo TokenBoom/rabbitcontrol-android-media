@@ -305,8 +305,8 @@ impl AndroidRuntime {
             my_epoch,
             WINDOW_DROP_SHUTDOWN_TIMEOUT,
             || {
-                crate::window_media::reset();
                 self.last_session_running.store(false, Ordering::Release);
+                crate::window_media::reset()
             },
         ) {
             OpenPrepOutcome::Ready => {}
@@ -333,15 +333,16 @@ impl AndroidRuntime {
             handle,
             WINDOW_DROP_SHUTDOWN_TIMEOUT,
             || {
-                crate::window_media::reset();
                 self.last_session_running.store(false, Ordering::Release);
+                crate::window_media::reset()
             },
             |h| {
                 // Window-media generation changes only under the session lock (here and in
                 // close/detach), so a delayed close can never invalidate this sink.
-                crate::window_media::reset();
+                let retired = crate::window_media::reset();
                 h.set_window_frame_sink(Some(crate::window_media::frame_sink()));
                 self.last_session_running.store(true, Ordering::Release);
+                retired
             },
         ) {
             InstallOutcome::Installed => {}
@@ -370,8 +371,8 @@ impl AndroidRuntime {
             lock_remote,
             WINDOW_DROP_SHUTDOWN_TIMEOUT,
             || {
-                crate::window_media::reset();
                 self.last_session_running.store(false, Ordering::Release);
+                crate::window_media::reset()
             },
         );
         active_session::log_close_anomaly("close_active_session_only", res);

@@ -692,5 +692,7 @@ mod review_pr10 {
     }
 }
 
+#[path = "window_media/binding_tests.rs"]
+mod binding_tests;
 #[path = "window_media/recovery_tests.rs"]
 mod recovery_tests;

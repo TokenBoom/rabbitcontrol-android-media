@@ -828,3 +828,35 @@ fn unexpected_handle_owner_prevents_join_until_the_next_reclaim() {
     );
     assert_eq!(state.events(), ["lock_remote", "detach_terminals", "join"]);
 }
+
+#[test]
+fn detach_and_install_drop_retired_resources_outside_session_lock() {
+    struct Cleanup<'a>(&'a RwLock<SessionSlot<FakeSession>>, &'a AtomicUsize);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            assert!(
+                self.0.try_write().is_ok(),
+                "resource cleanup held the session lock"
+            );
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let slot = RwLock::new(SessionSlot::<FakeSession>::default());
+    let epoch = AtomicU64::new(1);
+    let count = AtomicUsize::new(0);
+    let (old, _) = FakeSession::new();
+    install_fake(&slot, &epoch, 1, old);
+    let (new, _) = FakeSession::new();
+    let retire = || Cleanup(&slot, &count);
+    assert_eq!(
+        install_session(&slot, &epoch, 1, new, Duration::ZERO, retire, |_| retire()),
+        InstallOutcome::Installed
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    let target = slot.read().unwrap().disconnect_target();
+    assert_eq!(
+        close_slot(&slot, target, false, Duration::ZERO, retire),
+        CloseSlotResult::Closed
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+}

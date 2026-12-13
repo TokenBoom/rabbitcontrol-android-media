@@ -10,9 +10,13 @@
 //!   an IDR is enqueued, so the decoder never sees a frame whose reference was discarded.
 //! - Each sink is bound to the registry generation it was created in; [`reset`] bumps the
 //!   generation, so callbacks from a session that is still shutting down cannot recreate workers.
-//! - Decoder workers exist only for streams explicitly bound to a surface ([`Registry::entry`],
-//!   via `attach_window`); frames for unbound or already-unbound streams are dropped without
-//!   creating threads or signals.
+//! - Decoder workers exist only for streams explicitly bound to a surface ([`attach_window_surface`]);
+//!   frames for unbound, reserving, or already-unbound streams are dropped without creating threads
+//!   or signals (while still recording `last_seq` for recovery on bind).
+//! - Worker creation runs outside the registry lock under a per-stream reservation that coalesces
+//!   newer surfaces and releases superseded/failed native references outside all locks. Unbinding
+//!   or [`reset`] invalidates in-flight creations so late completions tear down cleanly without
+//!   resurrecting a binding or deleting a newer reservation.
 //! - Every stream binding owns a liveness flag checked under the signal lock: unbinding purges its
 //!   pending IDR requests/acks and a draining worker can no longer publish into a reused ID.
 //! - IDR requests track an optional sequence lower bound: `None` on a first bind before any frame
@@ -27,16 +31,19 @@
 //!   a reaper after the lock is released, so one slow decoder teardown never stalls other
 //!   streams' delivery or signal polling.
 
+mod binding;
 mod recovery;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use rc_session::{WindowEncodedFrame, WindowFrameSink};
 
+pub(crate) use binding::WindowSurface;
+use binding::{spawn_worker_thread, PendingReservation, WindowSurfaceSlot, WorkerSpawner};
 pub(crate) use recovery::PendingSignals;
 use recovery::RecoveryClock;
 
@@ -67,8 +74,7 @@ pub(crate) struct StreamEntry {
     alive: Arc<AtomicBool>,
     /// Set after a dropped frame; P frames are rejected until an IDR is enqueued.
     awaiting_idr: bool,
-    #[cfg(target_os = "android")]
-    surface: Arc<crate::ndk_media::WindowSurfaceCell>,
+    surface: Arc<WindowSurfaceSlot>,
 }
 
 impl StreamEntry {
@@ -103,18 +109,24 @@ type DecoderFactory = dyn Fn(u8, &StreamResources) -> Box<dyn WindowStreamDecode
 
 /// Per-stream resources handed to the decoder factory.
 pub(crate) struct StreamResources {
-    #[cfg(target_os = "android")]
-    pub surface: Arc<crate::ndk_media::WindowSurfaceCell>,
+    pub(crate) surface: Arc<WindowSurfaceSlot>,
 }
 
 pub(crate) struct Registry {
     pub(crate) streams: HashMap<u8, StreamEntry>,
+    reservations: HashMap<u8, PendingReservation>,
+    // Order concurrent Surface conversions without holding this lock across JNI.
+    next_attach_id: u64,
+    last_surface_change: [u64; 256],
     pub(crate) pending: Arc<Mutex<PendingSignals>>,
     factory: Arc<DecoderFactory>,
+    spawner: Arc<WorkerSpawner>,
     clock: RecoveryClock,
     generation: u64,
     /// Deactivated bindings awaiting [`teardown`] once the registry lock is released.
     retired: Vec<(u8, StreamEntry)>,
+    /// Evicted surface references awaiting drop once the registry lock is released.
+    released_surfaces: Vec<WindowSurface>,
     /// Newest frame sequence seen per stream (bound or not), used as the recovery point on bind.
     last_seq: HashMap<u8, u64>,
 }
@@ -125,43 +137,57 @@ impl Registry {
     }
 
     fn with_clock(factory: Arc<DecoderFactory>, clock: RecoveryClock) -> Self {
+        Self::with_clock_and_spawner(factory, clock, Arc::new(spawn_worker_thread))
+    }
+
+    fn with_clock_and_spawner(
+        factory: Arc<DecoderFactory>,
+        clock: RecoveryClock,
+        spawner: Arc<WorkerSpawner>,
+    ) -> Self {
         Self {
             streams: HashMap::new(),
+            reservations: HashMap::new(),
+            next_attach_id: 0,
+            last_surface_change: [0; 256],
             pending: Arc::new(Mutex::new(PendingSignals::default())),
             factory,
+            spawner,
             clock,
             generation: 0,
             retired: Vec::new(),
+            released_surfaces: Vec::new(),
             last_seq: HashMap::new(),
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_spawner(factory: Arc<DecoderFactory>, spawner: Arc<WorkerSpawner>) -> Self {
+        Self::with_clock_and_spawner(factory, RecoveryClock::Monotonic, spawner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_entry(&mut self, stream_id: u8) -> std::io::Result<&mut StreamEntry> {
+        if !self.streams.contains_key(&stream_id) {
+            let entry = binding::prepare_stream_entry(
+                stream_id,
+                &self.factory,
+                &self.spawner,
+                Arc::clone(&self.pending),
+            )?;
+            self.streams.insert(stream_id, entry);
+        }
+        Ok(self
+            .streams
+            .get_mut(&stream_id)
+            .expect("stream entry just inserted"))
+    }
+
     /// Binds `stream_id` (creating its decoder worker once); frames are only accepted for bound streams.
+    #[cfg(test)]
     pub(crate) fn entry(&mut self, stream_id: u8) -> &mut StreamEntry {
-        let pending = Arc::clone(&self.pending);
-        let factory = Arc::clone(&self.factory);
-        self.streams.entry(stream_id).or_insert_with(|| {
-            let resources = StreamResources {
-                #[cfg(target_os = "android")]
-                surface: Arc::new(crate::ndk_media::WindowSurfaceCell::new()),
-            };
-            let decoder = factory(stream_id, &resources);
-            let (tx, rx) = mpsc::sync_channel(STREAM_QUEUE_DEPTH);
-            let alive = Arc::new(AtomicBool::new(true));
-            let worker_alive = Arc::clone(&alive);
-            let worker = std::thread::Builder::new()
-                .name(format!("rc-win-dec-{stream_id}"))
-                .spawn(move || run_stream_worker(stream_id, rx, decoder, pending, worker_alive))
-                .ok();
-            StreamEntry {
-                tx,
-                worker,
-                alive,
-                awaiting_idr: false,
-                #[cfg(target_os = "android")]
-                surface: resources.surface,
-            }
-        })
+        self.try_entry(stream_id)
+            .expect("window decoder worker spawn failed in test")
     }
 
     pub(crate) fn deliver(&mut self, frame: WindowEncodedFrame) {
@@ -218,15 +244,39 @@ impl Registry {
         self.request_idr(stream_id, self.last_seq.get(&stream_id).copied());
     }
 
+    fn take_reservation(
+        &mut self,
+        stream_id: u8,
+        generation: u64,
+        id: u64,
+    ) -> Option<WindowSurface> {
+        if self.generation != generation || self.reservations.get(&stream_id)?.id != id {
+            return None;
+        }
+        self.reservations.remove(&stream_id).map(|res| res.surface)
+    }
+
     pub(crate) fn release(&mut self, stream_id: u8) {
+        // Invalidate even conversions which haven't returned a native reference yet.
+        self.last_surface_change[usize::from(stream_id)] = self.next_attach_id;
+        if let Some(res) = self.reservations.remove(&stream_id) {
+            self.released_surfaces.push(res.surface);
+        }
         if let Some(e) = self.streams.remove(&stream_id) {
             e.deactivate(&self.pending, stream_id);
+            if let Some(surface) = e.surface.replace(None) {
+                self.released_surfaces.push(surface);
+            }
             self.retired.push((stream_id, e));
         }
     }
 
     pub(crate) fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.next_attach_id = 0;
+        self.last_surface_change.fill(0);
+        self.released_surfaces
+            .extend(self.reservations.drain().map(|(_, res)| res.surface));
         let ids: Vec<u8> = self.streams.keys().copied().collect();
         for id in ids {
             self.release(id);
@@ -245,11 +295,17 @@ impl Registry {
 
 impl Drop for Registry {
     fn drop(&mut self) {
+        let mut surfaces = std::mem::take(&mut self.released_surfaces);
+        surfaces.extend(self.reservations.drain().map(|(_, res)| res.surface));
         let mut all = std::mem::take(&mut self.retired);
         for (id, e) in self.streams.drain() {
             e.deactivate(&self.pending, id);
+            if let Some(surface) = e.surface.replace(None) {
+                surfaces.push(surface);
+            }
             all.push((id, e));
         }
+        drop(surfaces);
         teardown(all);
     }
 }
@@ -300,14 +356,26 @@ pub(crate) fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::new(Arc::new(platform_decoder))))
 }
 
-pub(crate) fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let (out, retired) = {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn with_locked_registry<R>(
+    reg: &Mutex<Registry>,
+    f: impl FnOnce(&mut Registry) -> R,
+) -> R {
+    let (out, retired, surfaces) = {
+        let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
         let out = f(&mut guard);
-        (out, std::mem::take(&mut guard.retired))
+        (
+            out,
+            std::mem::take(&mut guard.retired),
+            std::mem::take(&mut guard.released_surfaces),
+        )
     };
+    drop(surfaces);
     teardown(retired);
     out
+}
+
+pub(crate) fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+    with_locked_registry(registry(), f)
 }
 
 /// Sink installed on a controller session via `SessionHandle::set_window_frame_sink`; inert once
@@ -323,15 +391,28 @@ pub fn frame_sink() -> WindowFrameSink {
     })
 }
 
-/// Stops all window decoders and invalidates every previously issued sink (session closed or replaced).
-pub fn reset() {
-    with_registry(Registry::reset);
+/// Reset runs under the session write lock. Move the actual native releases and
+/// reaper starts to the caller, after both locks have been released.
+pub(crate) struct RetiredBindings {
+    entries: Vec<(u8, StreamEntry)>,
+    surfaces: Vec<WindowSurface>,
 }
 
-/// Stops the decoder for one stream (window closed or its surface went away).
-#[cfg(not(target_os = "android"))]
-pub fn release_stream(stream_id: u8) {
-    with_registry(|r| r.release(stream_id));
+impl Drop for RetiredBindings {
+    fn drop(&mut self) {
+        self.surfaces.clear();
+        teardown(std::mem::take(&mut self.entries));
+    }
+}
+
+/// Invalidate old sinks and detach bindings atomically with session replacement.
+pub(crate) fn reset() -> RetiredBindings {
+    let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
+    r.reset();
+    RetiredBindings {
+        entries: std::mem::take(&mut r.retired),
+        surfaces: std::mem::take(&mut r.released_surfaces),
+    }
 }
 
 /// Returns `(streams needing an IDR, decoded IDRs as (stream_id, frame_seq))` since the last call.
@@ -339,28 +420,31 @@ pub fn drain_signals() -> (Vec<u8>, Vec<(u8, u64)>) {
     with_registry(|r| r.drain())
 }
 
-/// Binds (or with null, unbinds) the native window for `stream_id`; ownership of one reference moves in.
-#[cfg(target_os = "android")]
-pub fn attach_window(stream_id: u8, window: *mut crate::ndk_media::sys::ANativeWindow) {
-    if stream_id == 0 {
-        if !window.is_null() {
-            unsafe { crate::ndk_media::sys::ANativeWindow_release(window) };
-        }
-        return;
-    }
-    with_registry(|r| {
-        if window.is_null() {
-            r.release(stream_id);
-            return;
-        }
-        r.entry(stream_id).surface.replace(window);
-        r.request_fresh_idr(stream_id);
-    });
+/// Dispatches a `Core.attachWindowSurface` call through the shared bind/unbind path:
+/// - invalid/zero stream IDs are ignored without touching the surface or registry;
+/// - an explicit null surface unbinds and invalidates any in-flight creation;
+/// - a non-null surface that fails to convert keeps any existing binding intact;
+/// - a valid surface binds (preparing workers outside locks and coalescing concurrent attaches).
+pub(crate) fn attach_window_surface<FConvert>(
+    stream_id: i32,
+    surface_is_null: bool,
+    convert_surface: FConvert,
+) where
+    FConvert: FnOnce() -> Option<WindowSurface>,
+{
+    let _ = binding::dispatch_window_surface_attach(
+        registry(),
+        stream_id,
+        surface_is_null,
+        convert_surface,
+    );
 }
 
 #[cfg(target_os = "android")]
 fn platform_decoder(_stream_id: u8, res: &StreamResources) -> Box<dyn WindowStreamDecoder> {
-    Box::new(android::AndroidWindowDecoder::new(Arc::clone(&res.surface)))
+    Box::new(android::AndroidWindowDecoder::new(
+        res.surface.native_cell(),
+    ))
 }
 
 #[cfg(not(target_os = "android"))]

@@ -642,22 +642,18 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_attachWindowS
     surface: JObject,
 ) {
     catch_unwind_void(|| {
-        let Ok(sid) = u8::try_from(stream_id) else {
-            return;
-        };
+        let is_null = surface.is_null();
         #[cfg(target_os = "android")]
         {
-            let win = if surface.is_null() {
-                ptr::null_mut()
-            } else {
+            window_media::attach_window_surface(stream_id, is_null, || {
                 ndk_media::window_from_surface(&mut env, &surface)
-            };
-            window_media::attach_window(sid, win);
+                    .map(window_media::WindowSurface::Native)
+            });
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (&mut env, surface);
-            window_media::release_stream(sid);
+            let _ = &mut env;
+            window_media::attach_window_surface(stream_id, is_null, || None);
         }
     });
 }
