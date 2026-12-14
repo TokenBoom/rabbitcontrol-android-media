@@ -58,6 +58,7 @@ fn build_isolated_ipv6_runtime(tag: &str) -> (AndroidRuntime, PathBuf) {
         Arc::clone(&cert_mgr),
     );
     let rt = AndroidRuntime {
+        files_dir: temp_dir.clone(),
         device_name: Mutex::new("android-ipv6-test".to_string()),
         device_key,
         auth_path,

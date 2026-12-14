@@ -16,17 +16,19 @@ use std::time::{Duration, Instant};
 
 use rc_capture::CapturedFrame;
 use rc_encode::{BitstreamFormat, Codec, EncodedFrame, Encoder, EncoderCaps};
-use rc_pipeline::PipelineConfig;
+use rc_pipeline::{CodecAccelerationEvidence, PipelineConfig};
 use rc_types::{Error, Resolution, Result, Timestamp};
 
 use crate::host_android::{
     push_detach_surface_command, push_native_host_encoded_frame, signal_native_encoder_failed,
 };
-use crate::ndk_media::{get_codec_candidates, sys, CodecCandidate};
+use crate::ndk_media::{
+    classify_codec_name_is_software, get_codec_candidates, sys, CodecCandidate,
+};
 
 use super::config::{
     align_even_dimension, build_encoder_fallback_plan, compute_safe_pts_delta_us,
-    prepend_csd_if_missing, select_encoder_candidates, HostBitrateController,
+    prepend_csd_if_missing, select_encoder_candidates_for_attempt, HostBitrateController,
     HostEncoderCapabilities, HostEncoderProfile, QP_I_MIN, QP_MIN, QP_P_MIN,
 };
 use super::encode_native_frame_payload;
@@ -125,7 +127,7 @@ fn apply_param_i32(codec: *mut sys::AMediaCodec, key: &CStr, value: i32) {
     }
 }
 
-fn read_codec_name(codec: *mut sys::AMediaCodec, fallback: &str) -> String {
+fn read_codec_name(codec: *mut sys::AMediaCodec) -> Option<String> {
     let mut out_name: *mut std::ffi::c_char = ptr::null_mut();
     let rc = unsafe { sys::AMediaCodec_getName(codec, &mut out_name) };
     if rc == sys::AMEDIA_OK && !out_name.is_null() {
@@ -136,10 +138,10 @@ fn read_codec_name(codec: *mut sys::AMediaCodec, fallback: &str) -> String {
             sys::AMediaCodec_releaseName(codec, out_name);
         }
         if !name.is_empty() {
-            return name;
+            return Some(name);
         }
     }
-    fallback.to_string()
+    None
 }
 
 struct OpenedCodec {
@@ -147,6 +149,7 @@ struct OpenedCodec {
     window: AcquiredWindow,
     encoder_name: String,
     profile_tier: &'static str,
+    acceleration: CodecAccelerationEvidence,
 }
 
 enum OpenTierError {
@@ -268,18 +271,38 @@ fn try_open_candidate_tier(
     }
     owned_codec.mark_started();
 
+    let queried_name = read_codec_name(owned_codec.as_ptr());
     let fallback_name = if cand.name.is_empty() {
         mime.to_str().unwrap_or("mediacodec")
     } else {
         cand.name.as_str()
     };
-    let encoder_name = read_codec_name(owned_codec.as_ptr(), fallback_name);
+    let encoder_name = queried_name
+        .clone()
+        .unwrap_or_else(|| fallback_name.to_string());
+    let acceleration = if !cand.name.is_empty() {
+        if cand.hardware && !classify_codec_name_is_software(&encoder_name) {
+            CodecAccelerationEvidence::VerifiedHardware
+        } else {
+            CodecAccelerationEvidence::Software
+        }
+    } else if let Some(actual) = queried_name.as_deref() {
+        if classify_codec_name_is_software(actual) {
+            CodecAccelerationEvidence::Software
+        } else {
+            CodecAccelerationEvidence::DeclaredHardware
+        }
+    } else {
+        // 通用 MIME 回退且无法查询组件名时严禁虚构硬件加速。
+        CodecAccelerationEvidence::Unverified
+    };
 
     Ok(OpenedCodec {
         codec: owned_codec,
         window,
         encoder_name,
         profile_tier: profile.tier_name,
+        acceleration,
     })
 }
 
@@ -456,15 +479,20 @@ pub struct AndroidNdkHostEncoder {
     generation: u64,
     control: Arc<NdkEncoderControl>,
     worker: Option<JoinHandle<()>>,
+    acceleration: CodecAccelerationEvidence,
 }
 
 impl AndroidNdkHostEncoder {
-    pub fn open(cfg: &PipelineConfig) -> Result<Self> {
+    pub fn acceleration(&self) -> CodecAccelerationEvidence {
+        self.acceleration
+    }
+
+    pub fn open_with_policy(cfg: &PipelineConfig, require_hardware: bool) -> Result<Self> {
         let mime: &CStr = match cfg.codec {
             Codec::H264 => c"video/avc",
             Codec::Hevc => c"video/hevc",
             Codec::Av1 => {
-                return Err(Error::InvalidConfig(
+                return Err(Error::Encoder(
                     "Android NDK host encoder does not support AV1".to_string(),
                 ));
             }
@@ -476,7 +504,11 @@ impl AndroidNdkHostEncoder {
         let initial_bitrate = HostBitrateController::clamp_ceiling(cfg.bitrate_bps);
         let sdk_int = device_sdk_int();
 
-        let candidates = select_encoder_candidates(cfg.codec, &get_codec_candidates());
+        let candidates = select_encoder_candidates_for_attempt(
+            cfg.codec,
+            &get_codec_candidates(),
+            require_hardware,
+        );
         if candidates.is_empty() {
             return Err(Error::Encoder(format!(
                 "no compatible Android NDK encoder candidate for {}",
@@ -501,6 +533,17 @@ impl AndroidNdkHostEncoder {
                     profile,
                 ) {
                     Ok(ok) => {
+                        if require_hardware && !ok.acceleration.is_hardware() {
+                            last_err = format!(
+                                "encoder {} is not confirmed hardware ({:?}), rejected by require_hardware policy",
+                                ok.encoder_name, ok.acceleration
+                            );
+                            // Destroy codec BEFORE window per HAL teardown invariant.
+                            let OpenedCodec { codec, window, .. } = ok;
+                            drop(codec);
+                            drop(window);
+                            break;
+                        }
                         opened = Some(ok);
                         break 'outer;
                     }
@@ -520,6 +563,7 @@ impl AndroidNdkHostEncoder {
             window,
             encoder_name,
             profile_tier,
+            acceleration,
         } = opened.ok_or(Error::Encoder(last_err))?;
 
         let generation = allocate_surface_generation();
@@ -579,6 +623,7 @@ impl AndroidNdkHostEncoder {
             generation,
             control,
             worker: Some(worker),
+            acceleration,
         })
     }
 }
@@ -625,7 +670,7 @@ impl Encoder for AndroidNdkHostEncoder {
         };
         EncoderCaps {
             codec: self.codec,
-            hardware: true,
+            hardware: self.acceleration.is_hardware(),
             max_resolution: Resolution::new(3840, 2160),
             bitstream_format: BitstreamFormat::AnnexB,
             profiles,

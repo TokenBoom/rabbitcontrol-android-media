@@ -1,8 +1,10 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[cfg(target_os = "android")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 #[cfg(target_os = "android")]
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(target_os = "android")]
+use std::time::{Duration, Instant};
 
 use rc_encode::Codec;
 use rc_types::FrameKind;
@@ -269,6 +271,8 @@ pub(super) const fn drainer_active_poll_budget(first_rendered: bool) -> u32 {
 pub(super) struct CodecOutputDrainer {
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<u64>, Condvar)>,
+    render_notify: Arc<(Mutex<u64>, Condvar)>,
+    fatal_error: Arc<AtomicI32>,
     output_size: Arc<AtomicU64>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -278,9 +282,13 @@ impl CodecOutputDrainer {
     pub(super) fn spawn(codec: *mut sys::AMediaCodec, counters: DecoderCounters) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let render_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let fatal_error = Arc::new(AtomicI32::new(0));
         let output_size = Arc::new(AtomicU64::new(0));
         let stop_bg = Arc::clone(&stop);
         let wake_bg = Arc::clone(&wake);
+        let render_bg = Arc::clone(&render_notify);
+        let fatal_bg = Arc::clone(&fatal_error);
         let size_bg = Arc::clone(&output_size);
         let codec_addr = codec as usize;
 
@@ -376,6 +384,11 @@ impl CodecOutputDrainer {
                             }
                             first_rendered = true;
                             counters.add_rendered();
+                            let (r_lock, r_cvar) = &*render_bg;
+                            let mut r_seq = r_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            *r_seq = counters.rendered();
+                            drop(r_seq);
+                            r_cvar.notify_all();
                         }
 
                         let cur_seq = *wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -393,6 +406,14 @@ impl CodecOutputDrainer {
                         continue;
                     } else if idx == sys::AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED {
                         continue;
+                    } else if idx < 0 && idx != sys::AMEDIACODEC_INFO_TRY_AGAIN_LATER {
+                        let code = i32::try_from(idx).unwrap_or(-10000);
+                        fatal_bg.store(code, Ordering::Release);
+                        let (r_lock, r_cvar) = &*render_bg;
+                        let _g = r_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        drop(_g);
+                        r_cvar.notify_all();
+                        break;
                     } else {
                         let cur_seq = *wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
                         if cur_seq != seen_seq {
@@ -409,6 +430,8 @@ impl CodecOutputDrainer {
         Self {
             stop,
             wake,
+            render_notify,
+            fatal_error,
             output_size,
             handle,
         }
@@ -417,6 +440,60 @@ impl CodecOutputDrainer {
     #[inline]
     pub(super) fn take_output_size(&self) -> u64 {
         self.output_size.swap(0, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(super) fn take_fatal_error(&self) -> Option<i32> {
+        let rc = self.fatal_error.swap(0, Ordering::AcqRel);
+        (rc != 0).then_some(rc)
+    }
+
+    /// 仅用于低频 IDR 帧确认：在严格有界的 `timeout` 内等待渲染线程实际输出一帧（或立即捕获致命输出错误）。
+    pub(super) fn wait_for_render_or_error(
+        &self,
+        prev_rendered: u64,
+        timeout: Duration,
+    ) -> std::result::Result<bool, i32> {
+        if self.handle.is_none() {
+            return Ok(false);
+        }
+        let rc = self.fatal_error.load(Ordering::Acquire);
+        if rc != 0 {
+            self.fatal_error.store(0, Ordering::Release);
+            return Err(rc);
+        }
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.render_notify;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let err_rc = self.fatal_error.load(Ordering::Acquire);
+            if err_rc != 0 {
+                self.fatal_error.store(0, Ordering::Release);
+                return Err(err_rc);
+            }
+            if *guard > prev_rendered {
+                return Ok(true);
+            }
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            let (next_guard, wait_res) = cvar
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                let err_rc = self.fatal_error.load(Ordering::Acquire);
+                if err_rc != 0 {
+                    self.fatal_error.store(0, Ordering::Release);
+                    return Err(err_rc);
+                }
+                return Ok(*guard > prev_rendered);
+            }
+        }
     }
 
     #[inline]
@@ -436,6 +513,14 @@ impl CodecOutputDrainer {
             let _guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
         }
         self.wake.1.notify_all();
+        {
+            let _guard = self
+                .render_notify
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        self.render_notify.1.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }

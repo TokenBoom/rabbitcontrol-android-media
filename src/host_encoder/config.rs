@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use rc_encode::Codec;
 
 use crate::annexb::{inspect_annexb, inspect_hevc_annexb};
-use crate::ndk_media::CodecCandidate;
+use crate::ndk_media::{classify_codec_name_is_software, CodecCandidate};
 
 /// Matches `MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR`.
 pub const BITRATE_MODE_VBR: i32 = 1;
@@ -169,7 +169,21 @@ pub fn build_encoder_fallback_plan(
 /// - `Codec::H264`: hardware-first, capped at [`MAX_H264_NAMED_CANDIDATES`], followed by a
 ///   generic MIME fallback (`name = ""`) for `AMediaCodec_createEncoderByType("video/avc")`.
 /// - `Codec::Av1`: unsupported on Android host -> empty list.
+#[cfg(test)]
 pub fn select_encoder_candidates(codec_kind: Codec, all: &[CodecCandidate]) -> Vec<CodecCandidate> {
+    select_encoder_candidates_for_attempt(codec_kind, all, false)
+}
+
+/// 按尝试策略筛选 Android 被控端编码候选列表。
+///
+/// - `require_hardware == true` 时仅允许显式硬件且非已知软件组件名的候选；
+///   若 `all` 完全未含编码候选（旧版 APK），仅允许回退通用 MIME 且标记 `hardware: false`（由运行时
+///   `AMediaCodec_getName` 复核拒绝软件实现），绝不虚构 `hardware: true`。
+pub fn select_encoder_candidates_for_attempt(
+    codec_kind: Codec,
+    all: &[CodecCandidate],
+    require_hardware: bool,
+) -> Vec<CodecCandidate> {
     match codec_kind {
         Codec::Hevc => {
             let mut matched: Vec<CodecCandidate> = all
@@ -178,6 +192,7 @@ pub fn select_encoder_candidates(codec_kind: Codec, all: &[CodecCandidate]) -> V
                     c.encoder
                         && c.hardware
                         && !c.name.is_empty()
+                        && !classify_codec_name_is_software(&c.name)
                         && Codec::parse_lossy(&c.codec) == Some(Codec::Hevc)
                         && c.max_width >= MIN_HOST_HW_ENCODER_WIDTH
                         && c.max_height >= MIN_HOST_HW_ENCODER_HEIGHT
@@ -194,34 +209,39 @@ pub fn select_encoder_candidates(codec_kind: Codec, all: &[CodecCandidate]) -> V
             matched
         }
         Codec::H264 => {
+            let has_any_encoder_probe = all.iter().any(|c| c.encoder);
             let mut matched: Vec<CodecCandidate> = all
                 .iter()
                 .filter(|c| {
                     c.encoder
                         && !c.name.is_empty()
                         && Codec::parse_lossy(&c.codec) == Some(Codec::H264)
+                        && (!require_hardware
+                            || (c.hardware && !classify_codec_name_is_software(&c.name)))
                 })
                 .cloned()
                 .collect();
             matched.sort_by_key(|c| {
                 std::cmp::Reverse((
-                    c.hardware,
+                    c.hardware && !classify_codec_name_is_software(&c.name),
                     c.low_latency,
                     u64::from(c.max_width) * u64::from(c.max_height),
                 ))
             });
             matched.truncate(MAX_H264_NAMED_CANDIDATES);
-            matched.push(CodecCandidate {
-                codec: "h264".to_string(),
-                name: String::new(),
-                hardware: true,
-                low_latency: false,
-                max_width: 3840,
-                max_height: 2160,
-                encoder: true,
-                supports_vbr: true,
-                supports_cbr: true,
-            });
+            if !require_hardware || !has_any_encoder_probe {
+                matched.push(CodecCandidate {
+                    codec: "h264".to_string(),
+                    name: String::new(),
+                    hardware: false,
+                    low_latency: false,
+                    max_width: 3840,
+                    max_height: 2160,
+                    encoder: true,
+                    supports_vbr: true,
+                    supports_cbr: true,
+                });
+            }
             matched
         }
         Codec::Av1 => Vec::new(),

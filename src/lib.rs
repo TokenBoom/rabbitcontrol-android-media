@@ -50,6 +50,7 @@ pub fn core_info_json() -> Value {
         "punchVersion": info.punch_version,
         "beaconVersion": info.beacon_version,
         "abiVersion": info.abi_version,
+        "codecChoiceV1": true,
         // Backward-compatible aliases
         "coreGitSha": info.git_commit,
         "builtAt": info.build_timestamp,
@@ -468,6 +469,20 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_pollSessionUp
             Some(val) => string_to_jstr(env, &val.to_string()),
             None => ptr::null_mut(),
         }
+    })
+}
+
+/// Additive ABI v2 JNI entry returning the active session's latest `codec_choice_v1` snapshot JSON:
+/// `{"snapshot": CodecChoiceSnapshot | null}`.
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_codecChoiceSnapshotJson(
+    mut env: JNIEnv,
+    _: JObject,
+) -> jstring {
+    catch_unwind_jstring_or_fallback(&mut env, r#"{"snapshot":null}"#, |env| {
+        let snapshot = runtime::global_runtime().and_then(|rt| rt.codec_choice_snapshot());
+        let payload = json!({ "snapshot": snapshot }).to_string();
+        string_to_jstr(env, &payload)
     })
 }
 

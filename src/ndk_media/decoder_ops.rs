@@ -1,7 +1,7 @@
 //! Android NDK `AMediaCodec` input acquisition, leak-free buffer-capacity recovery,
 //! and safe flush/error lifecycle helpers for `AndroidSurfaceDecoder`.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rc_decode::DecodeOutput;
 use rc_encode::Codec;
@@ -16,7 +16,7 @@ use super::input_policy::{
     THROTTLE_TIMEOUT, THROTTLE_TOO_SMALL,
 };
 use super::stream::CodecOutputDrainer;
-use super::{sys, AndroidSurfaceDecoder};
+use super::{sys, AndroidSurfaceDecoder, DecoderTarget};
 
 impl AndroidSurfaceDecoder {
     #[inline]
@@ -133,9 +133,9 @@ impl AndroidSurfaceDecoder {
                             "ndk_decode event=input_dequeue_error codec={codec_str} is_idr={is_idr} code={code} retries={retries} wait_us={wait_us}"
                         )
                     });
-                    self.release_codec();
-                    self.needs_keyframe = true;
-                    return self.return_need_keyframe();
+                    return self.handle_runtime_codec_error(format!(
+                        "AMediaCodec_dequeueInputBuffer failed: code={code} codec={codec_str}"
+                    ));
                 }
                 InputDequeueOutcome::TimedOut {
                     retries: first_retries,
@@ -179,9 +179,9 @@ impl AndroidSurfaceDecoder {
                                     "ndk_decode event=input_dequeue_error_post_flush codec={codec_str} code={code} retries={total} wait_us={wait_us}"
                                 )
                             });
-                            self.release_codec();
-                            self.needs_keyframe = true;
-                            return self.return_need_keyframe();
+                            return self.handle_runtime_codec_error(format!(
+                                "AMediaCodec_dequeueInputBuffer post-flush failed: code={code} codec={codec_str}"
+                            ));
                         }
                         InputDequeueOutcome::TimedOut {
                             retries: post_retries,
@@ -335,19 +335,60 @@ impl AndroidSurfaceDecoder {
                         data.len()
                     )
                 });
-                self.release_codec();
-                self.needs_keyframe = true;
-                return self.return_need_keyframe();
+                return self.handle_runtime_codec_error(format!(
+                    "AMediaCodec_queueInputBuffer failed: code={q_res} codec={codec_str}"
+                ));
             }
 
             if is_idr {
                 self.needs_keyframe = false;
             }
             self.counters.add_decoded();
+            if self.counters.rendered() > self.rendered_baseline {
+                self.has_rendered_frame = true;
+                self.consecutive_codec_errors = 0;
+            }
+
+            let is_main = matches!(self.target, DecoderTarget::Main);
             if let Some(ref d) = self.drainer {
                 d.notify_input_queued();
+                if is_main && is_idr && !self.has_rendered_frame {
+                    // 仅在主桌面流冷启动首帧 IDR 上做紧有界（25ms）出画等待，
+                    // 避免 60fps 队列溢出风暴，同时避免单应用窗口流阻塞或误丢 IDR 确认。
+                    match d
+                        .wait_for_render_or_error(self.rendered_baseline, Duration::from_millis(25))
+                    {
+                        Ok(true) => {
+                            self.has_rendered_frame = true;
+                            self.consecutive_codec_errors = 0;
+                            return Ok(DecodeOutput::Frame(self.dummy_frame(deadline_ts)));
+                        }
+                        Ok(false) => {
+                            return Ok(DecodeOutput::Nothing);
+                        }
+                        Err(rc) => {
+                            let codec_str = self.stream.codec_kind.as_str();
+                            return self.handle_runtime_codec_error(format!(
+                                "AMediaCodec output error {rc} while decoding IDR for {codec_str}"
+                            ));
+                        }
+                    }
+                }
+                if let Some(rc) = d.take_fatal_error() {
+                    let codec_str = self.stream.codec_kind.as_str();
+                    return self.handle_runtime_codec_error(format!(
+                        "AMediaCodec output error {rc} for {codec_str}"
+                    ));
+                }
             }
-            return Ok(DecodeOutput::Frame(self.dummy_frame(deadline_ts)));
+            if self.counters.rendered() > self.rendered_baseline {
+                self.has_rendered_frame = true;
+                self.consecutive_codec_errors = 0;
+            }
+            if !is_main || self.has_rendered_frame {
+                return Ok(DecodeOutput::Frame(self.dummy_frame(deadline_ts)));
+            }
+            return Ok(DecodeOutput::Nothing);
         }
     }
 }

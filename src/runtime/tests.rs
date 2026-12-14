@@ -91,6 +91,7 @@ fn apply_and_persist_session_writes_auth_json_and_updates_memory() {
         Arc::clone(&cert_mgr),
     );
     let rt = AndroidRuntime {
+        files_dir: temp_dir.clone(),
         device_name: Mutex::new("test-android".to_string()),
         device_key,
         auth_path: auth_path.clone(),
@@ -176,6 +177,7 @@ fn upnp_status_payload_reflects_disabled_and_unconnected_states() {
         Arc::clone(&cert_mgr),
     );
     let rt = AndroidRuntime {
+        files_dir: temp_dir.clone(),
         device_name: Mutex::new("test-android".to_string()),
         device_key: "key".to_string(),
         auth_path,
@@ -258,6 +260,7 @@ pub(super) fn build_isolated_test_runtime(tag: &str) -> (AndroidRuntime, PathBuf
         Arc::clone(&cert_mgr),
     );
     let rt = AndroidRuntime {
+        files_dir: temp_dir.clone(),
         device_name: Mutex::new("test-android".to_string()),
         device_key: "key".to_string(),
         auth_path,

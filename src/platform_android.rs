@@ -14,7 +14,10 @@ use rc_client_core::platform::{
 use rc_client_core::proxy::{ProxyConfig, ProxyMode, ProxyProtocol};
 use rc_decode::Decoder;
 use rc_encode::Encoder;
-use rc_pipeline::{CodecCapability, PipelineConfig, PlatformMediaProvider};
+use rc_pipeline::{
+    CodecAccelerationEvidence, CodecAttemptPolicy, CodecCapability, CodecEvidenceSnapshot,
+    CreatedDecoder, CreatedEncoder, PipelineConfig, PlatformMediaProvider,
+};
 use rc_render::Renderer;
 use rc_session::ClipboardBackend;
 use rc_types::{Resolution, Result};
@@ -24,8 +27,10 @@ use crate::host_android::{
 };
 use crate::ndk_audio::AAudioPlayer;
 use crate::ndk_media::{
-    probed_decode_capabilities, probed_encode_capabilities, supports_hardware_hevc_encoder,
-    AndroidSurfaceDecoder, AndroidSurfaceRenderer,
+    current_codec_evidence_snapshot, get_codec_candidates, is_named_hardware,
+    prefer_hardware_decode, probed_decode_capabilities, probed_encode_capabilities,
+    select_decoder_candidates_for_attempt, supports_hardware_hevc_decoder,
+    supports_hardware_hevc_encoder, AndroidSurfaceDecoder, AndroidSurfaceRenderer,
 };
 
 /// Maximum raw JPEG size accepted for host wallpaper previews.
@@ -154,12 +159,32 @@ impl PlatformMediaProvider for AndroidMediaProvider {
         supports_hardware_hevc_encoder()
     }
 
+    fn supports_hevc_encode(&self) -> bool {
+        supports_hardware_hevc_encoder()
+    }
+
+    fn supports_hevc_decode(&self) -> bool {
+        supports_hardware_hevc_decoder()
+    }
+
     fn encode_capabilities(&self) -> Vec<CodecCapability> {
         probed_encode_capabilities()
     }
 
     fn decode_capabilities(&self) -> Vec<CodecCapability> {
         probed_decode_capabilities()
+    }
+
+    fn codec_evidence_snapshot(&self) -> CodecEvidenceSnapshot {
+        current_codec_evidence_snapshot()
+    }
+
+    fn codec_evidence_snapshot_with_caps(
+        &self,
+        _encode_caps: &[CodecCapability],
+        _decode_caps: &[CodecCapability],
+    ) -> CodecEvidenceSnapshot {
+        current_codec_evidence_snapshot()
     }
 
     fn create_capture(
@@ -177,20 +202,39 @@ impl PlatformMediaProvider for AndroidMediaProvider {
     }
 
     fn create_encoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Encoder>, &'static str)> {
+        let created = self.create_encoder_for_attempt(cfg, &CodecAttemptPolicy::auto(false))?;
+        Ok((created.encoder, created.label))
+    }
+
+    fn create_encoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedEncoder> {
         if !host_codec_supported(cfg.codec) {
-            return Err(rc_types::Error::InvalidConfig(format!(
+            return Err(rc_types::Error::Encoder(format!(
                 "Android HostScreenEncoder does not support requested codec {}",
                 cfg.codec.as_str()
             )));
         }
         #[cfg(target_os = "android")]
         if crate::host_encoder::surface::is_native_host_encoder_enabled() {
-            match crate::host_encoder::ndk::AndroidNdkHostEncoder::open(cfg) {
-                Ok(enc) => return Ok((Box::new(enc), "mediacodec-ndk-enc")),
+            match crate::host_encoder::ndk::AndroidNdkHostEncoder::open_with_policy(
+                cfg,
+                policy.require_hardware,
+            ) {
+                Ok(enc) => {
+                    let acceleration = enc.acceleration();
+                    return Ok(CreatedEncoder {
+                        encoder: Box::new(enc),
+                        label: "mediacodec-ndk-enc",
+                        acceleration,
+                    });
+                }
                 Err(err) => {
-                    // HEVC NDK failure returns Err immediately so `host_bridge` switches to
-                    // H.264 NDK in milliseconds instead of waiting for CODEC_MISMATCH_GRACE.
-                    if cfg.codec != rc_encode::Codec::H264 {
+                    // HEVC NDK failure or strict hardware policy returns Err immediately so
+                    // `host_bridge` falls back cleanly instead of silently downgrading.
+                    if cfg.codec != rc_encode::Codec::H264 || policy.require_hardware {
                         return Err(err);
                     }
                     // For H.264 on severely broken ROMs where every NDK tier fails, fall back
@@ -216,12 +260,20 @@ impl PlatformMediaProvider for AndroidMediaProvider {
                         0,
                         cfg.bitrate_bps,
                     );
-                    return Ok((
-                        Box::new(AndroidPassthroughEncoder::new(cfg.codec)),
-                        "mediacodec-enc",
-                    ));
+                    return Ok(CreatedEncoder {
+                        encoder: Box::new(AndroidPassthroughEncoder::new(cfg.codec)),
+                        label: "mediacodec-enc",
+                        acceleration: passthrough_encoder_acceleration(cfg.codec),
+                    });
                 }
             }
+        }
+        let acceleration = passthrough_encoder_acceleration(cfg.codec);
+        if policy.require_hardware && acceleration == CodecAccelerationEvidence::Software {
+            return Err(rc_types::Error::Encoder(format!(
+                "hardware encoder required for {}, but only software Android encoder candidates exist",
+                cfg.codec.as_str()
+            )));
         }
         let even_w = crate::host_encoder::config::align_even_dimension(cfg.resolution.width);
         let even_h = crate::host_encoder::config::align_even_dimension(cfg.resolution.height);
@@ -236,16 +288,64 @@ impl PlatformMediaProvider for AndroidMediaProvider {
             0,
             cfg.bitrate_bps,
         );
-        Ok((
-            Box::new(AndroidPassthroughEncoder::new(cfg.codec)),
-            "mediacodec-enc",
-        ))
+        Ok(CreatedEncoder {
+            encoder: Box::new(AndroidPassthroughEncoder::new(cfg.codec)),
+            label: "mediacodec-enc",
+            acceleration,
+        })
     }
 
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
-        let dec =
-            AndroidSurfaceDecoder::new(cfg.resolution.width, cfg.resolution.height, cfg.codec);
-        Ok((Box::new(dec), "mediacodec"))
+        let created = self.create_decoder_for_attempt(cfg, &CodecAttemptPolicy::auto(false))?;
+        Ok((created.decoder, created.label))
+    }
+
+    fn create_decoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedDecoder> {
+        let prefer_hw = cfg.prefer_hardware && prefer_hardware_decode();
+        let all = get_codec_candidates();
+        let candidates = select_decoder_candidates_for_attempt(
+            cfg.codec,
+            &all,
+            prefer_hw,
+            policy.require_hardware,
+        );
+        let has_any_decoder_probe = all.iter().any(|c| !c.encoder);
+        if policy.require_hardware && candidates.is_empty() {
+            return Err(rc_types::Error::Decoder(format!(
+                "hardware decoder required for {}, but no Android hardware MediaCodec candidate is available",
+                cfg.codec.as_str()
+            )));
+        }
+        if !policy.require_hardware && has_any_decoder_probe && candidates.is_empty() {
+            return Err(rc_types::Error::Decoder(format!(
+                "no Android MediaCodec decoder candidate available for {}",
+                cfg.codec.as_str()
+            )));
+        }
+        let acceleration = if let Some(first) = candidates.first() {
+            if is_named_hardware(first) {
+                CodecAccelerationEvidence::DeclaredHardware
+            } else {
+                CodecAccelerationEvidence::Software
+            }
+        } else {
+            CodecAccelerationEvidence::Unverified
+        };
+        let dec = AndroidSurfaceDecoder::new_with_policy(
+            cfg.resolution.width,
+            cfg.resolution.height,
+            cfg.codec,
+            policy.require_hardware,
+        );
+        Ok(CreatedDecoder {
+            decoder: Box::new(dec),
+            label: "mediacodec",
+            acceleration,
+        })
     }
 
     fn create_renderer(&self, _cfg: &PipelineConfig) -> Result<(Box<dyn Renderer>, &'static str)> {
@@ -338,6 +438,24 @@ fn host_codec_supported(codec: rc_encode::Codec) -> bool {
         rc_encode::Codec::H264 => true,
         rc_encode::Codec::Hevc => supports_hardware_hevc_encoder(),
         rc_encode::Codec::Av1 => false,
+    }
+}
+
+fn passthrough_encoder_acceleration(codec: rc_encode::Codec) -> CodecAccelerationEvidence {
+    let all = get_codec_candidates();
+    let has_hw = all.iter().any(|c| {
+        c.encoder && is_named_hardware(c) && rc_encode::Codec::parse_lossy(&c.codec) == Some(codec)
+    });
+    if has_hw {
+        return CodecAccelerationEvidence::DeclaredHardware;
+    }
+    let has_sw = all.iter().any(|c| {
+        c.encoder && !is_named_hardware(c) && rc_encode::Codec::parse_lossy(&c.codec) == Some(codec)
+    });
+    if has_sw {
+        CodecAccelerationEvidence::Software
+    } else {
+        CodecAccelerationEvidence::Unverified
     }
 }
 

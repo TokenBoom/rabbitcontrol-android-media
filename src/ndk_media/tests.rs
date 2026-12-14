@@ -1,4 +1,7 @@
 use super::*;
+use rc_pipeline::{
+    CodecAccelerationEvidence, CodecRestrictionReason, CodecSupportState, LatencyTier,
+};
 
 fn sample_candidates() -> Vec<CodecCandidate> {
     vec![
@@ -292,8 +295,8 @@ fn probed_encode_capabilities_gates_hw_hevc_and_never_advertises_av1() {
     let legacy_caps = probed_encode_capabilities_for(&legacy);
     assert_eq!(legacy_caps.len(), 1);
     assert_eq!(legacy_caps[0].codec, Codec::H264);
-    assert!(legacy_caps[0].hardware);
-    assert_eq!(legacy_caps[0].latency_tier, LatencyTier::UltraLow);
+    assert!(!legacy_caps[0].hardware);
+    assert_eq!(legacy_caps[0].latency_tier, LatencyTier::Normal);
 
     // 2. Software-only HEVC encoder or tiny resolution HEVC encoder must never enable HEVC.
     let sw_hevc = vec![
@@ -716,4 +719,111 @@ fn media_diagnostics_tracks_and_resets_input_dequeue_counters_and_max_us() {
     assert_eq!(cleared.need_keyframe_returns, 0);
     assert_eq!(cleared.input_dequeue_max_us, 0);
     assert_eq!(cleared.decode_max_us, 0);
+}
+
+#[test]
+fn select_decoder_candidates_for_attempt_enforces_require_hardware_and_software_name_filter() {
+    let cands = vec![
+        CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.android.hevc.decoder".to_string(),
+            hardware: true, // mislabeled software name must still be rejected under require_hardware
+            low_latency: false,
+            max_width: 3840,
+            max_height: 2160,
+            encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
+        },
+        CodecCandidate {
+            codec: "av1".to_string(),
+            name: "c2.google.av1.decoder".to_string(),
+            hardware: false,
+            low_latency: false,
+            max_width: 3840,
+            max_height: 2160,
+            encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
+        },
+        CodecCandidate {
+            codec: "h264".to_string(),
+            name: "c2.qti.avc.decoder.low_latency".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 4096,
+            max_height: 2176,
+            encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
+        },
+    ];
+
+    assert!(select_decoder_candidates_for_attempt(Codec::Hevc, &cands, true, true).is_empty());
+    assert!(select_decoder_candidates_for_attempt(Codec::Av1, &cands, true, true).is_empty());
+    let h264_hw = select_decoder_candidates_for_attempt(Codec::H264, &cands, true, true);
+    assert_eq!(h264_hw.len(), 1);
+    assert_eq!(h264_hw[0].name, "c2.qti.avc.decoder.low_latency");
+}
+
+#[test]
+fn probed_codec_evidence_snapshot_distinguishes_empty_hw_sw_and_disabled() {
+    // 1. Empty candidates must not fabricate hardware acceleration.
+    let empty = probed_codec_evidence_snapshot(&[], true, 1);
+    let h264_enc = empty.encode_for(Codec::H264).unwrap();
+    assert_eq!(h264_enc.acceleration, CodecAccelerationEvidence::Unverified);
+    assert_eq!(h264_enc.reason, CodecRestrictionReason::UnknownCapability);
+    let av1_enc = empty.encode_for(Codec::Av1).unwrap();
+    assert_eq!(av1_enc.support, CodecSupportState::Unsupported);
+    assert_eq!(av1_enc.reason, CodecRestrictionReason::NoImplementation);
+    let av1_dec = empty.decode_for(Codec::Av1).unwrap();
+    assert_eq!(av1_dec.support, CodecSupportState::Unknown);
+
+    // 2. Real candidates with HW HEVC decode + SW H.264 decode + no AV1 decode.
+    let cands = vec![
+        CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.qti.hevc.decoder.low_latency".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 4096,
+            max_height: 2176,
+            encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
+        },
+        CodecCandidate {
+            codec: "h264".to_string(),
+            name: "c2.android.avc.decoder".to_string(),
+            hardware: false,
+            low_latency: false,
+            max_width: 1920,
+            max_height: 1080,
+            encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
+        },
+    ];
+    let hw_on = probed_codec_evidence_snapshot(&cands, true, 2);
+    assert_eq!(
+        hw_on.decode_for(Codec::Hevc).unwrap().acceleration,
+        CodecAccelerationEvidence::DeclaredHardware
+    );
+    assert_eq!(
+        hw_on.decode_for(Codec::H264).unwrap().acceleration,
+        CodecAccelerationEvidence::Software
+    );
+    assert_eq!(
+        hw_on.decode_for(Codec::Av1).unwrap().support,
+        CodecSupportState::Unsupported
+    );
+
+    // 3. Hardware decode disabled: HW-only HEVC reports HardwareDisabled, SW H.264 stays Supported(Software).
+    let hw_off = probed_codec_evidence_snapshot(&cands, false, 3);
+    let hevc_off = hw_off.decode_for(Codec::Hevc).unwrap();
+    assert_eq!(hevc_off.support, CodecSupportState::Unsupported);
+    assert_eq!(hevc_off.reason, CodecRestrictionReason::HardwareDisabled);
+    let h264_off = hw_off.decode_for(Codec::H264).unwrap();
+    assert_eq!(h264_off.support, CodecSupportState::Supported);
+    assert_eq!(h264_off.acceleration, CodecAccelerationEvidence::Software);
 }

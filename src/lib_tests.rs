@@ -37,6 +37,7 @@ fn core_info_json_exposes_real_core_build_info_and_abi_v2() {
     assert!(info["sessionProtocolVersion"].as_u64().is_some());
     assert!(info["punchVersion"].as_u64().is_some());
     assert!(info["beaconVersion"].as_u64().is_some());
+    assert_eq!(info["codecChoiceV1"].as_bool(), Some(true));
 }
 
 #[test]

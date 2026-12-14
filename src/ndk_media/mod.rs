@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rc_capture::FrameTexture;
 use rc_decode::{DecodeOutput, DecodedFrame, Decoder};
 use rc_encode::Codec;
-use rc_pipeline::{ChromaSubsampling, CodecCapability, LatencyTier};
+use rc_pipeline::{CodecCapability, CodecEvidenceSnapshot};
 use rc_render::Renderer;
 #[cfg(target_os = "android")]
 use rc_types::Error;
@@ -122,7 +122,7 @@ impl DecoderCounters {
     }
 
     pub(crate) fn rendered(&self) -> u64 {
-        self.cells().1.load(Ordering::Relaxed)
+        self.cells().1.load(Ordering::Acquire)
     }
 
     pub(crate) fn dropped(&self) -> u64 {
@@ -142,43 +142,23 @@ pub fn set_prefer_hardware_decode(prefer_hardware: bool) {
     }
 }
 
-pub fn select_decoder_candidates(
-    codec_kind: Codec,
-    all: &[CodecCandidate],
-    prefer_hardware: bool,
-) -> Vec<CodecCandidate> {
-    let mut matched: Vec<CodecCandidate> = all
-        .iter()
-        .filter(|c| !c.encoder && Codec::parse_lossy(&c.codec) == Some(codec_kind))
-        .cloned()
-        .collect();
-    if prefer_hardware {
-        matched.sort_by_key(|c| {
-            std::cmp::Reverse((
-                c.hardware,
-                c.low_latency,
-                u64::from(c.max_width) * u64::from(c.max_height),
-            ))
-        });
-        return matched;
-    }
-    let mut sw_only: Vec<CodecCandidate> =
-        matched.iter().filter(|c| !c.hardware).cloned().collect();
-    if !sw_only.is_empty() {
-        sw_only.sort_by_key(|c| {
-            std::cmp::Reverse((
-                c.low_latency,
-                u64::from(c.max_width) * u64::from(c.max_height),
-            ))
-        });
-        return sw_only;
-    }
-    matched
-}
+mod capabilities;
+pub(crate) use capabilities::is_named_hardware;
+use capabilities::supports_hardware_hevc_encoder_for;
+pub use capabilities::{
+    classify_codec_name_is_software, select_decoder_candidates_for_attempt,
+    supports_hardware_hevc_decoder_for,
+};
+#[cfg(test)]
+use capabilities::{
+    probed_codec_evidence_snapshot, probed_decode_capabilities_for, probed_encode_capabilities_for,
+    select_decoder_candidates,
+};
 
 pub fn set_codec_candidates(candidates: Vec<CodecCandidate>) {
     let lock = CODEC_CANDIDATES.get_or_init(|| Mutex::new(Vec::new()));
     *lock.lock().unwrap_or_else(|e| e.into_inner()) = candidates;
+    DECODE_PREF_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 pub(crate) fn get_codec_candidates() -> Vec<CodecCandidate> {
@@ -189,189 +169,29 @@ pub(crate) fn get_codec_candidates() -> Vec<CodecCandidate> {
         .clone()
 }
 
-const MIN_HOST_HW_ENCODER_WIDTH: u32 = 640;
-const MIN_HOST_HW_ENCODER_HEIGHT: u32 = 480;
-
-pub(crate) fn supports_hardware_hevc_encoder_for(candidates: &[CodecCandidate]) -> bool {
-    candidates.iter().any(|c| {
-        c.encoder
-            && c.hardware
-            && !c.name.is_empty()
-            && Codec::parse_lossy(&c.codec) == Some(Codec::Hevc)
-            && c.max_width >= MIN_HOST_HW_ENCODER_WIDTH
-            && c.max_height >= MIN_HOST_HW_ENCODER_HEIGHT
-    })
-}
-
 pub fn supports_hardware_hevc_encoder() -> bool {
     supports_hardware_hevc_encoder_for(&get_codec_candidates())
 }
 
-pub fn probed_encode_capabilities() -> Vec<CodecCapability> {
-    probed_encode_capabilities_for(&get_codec_candidates())
+pub fn supports_hardware_hevc_decoder() -> bool {
+    prefer_hardware_decode() && supports_hardware_hevc_decoder_for(&get_codec_candidates())
 }
 
-pub(crate) fn probed_encode_capabilities_for(
-    candidates: &[CodecCandidate],
-) -> Vec<CodecCapability> {
-    let mut caps = Vec::new();
-
-    // Only advertise HEVC when the Android APK reported a hardware HEVC encoder candidate
-    // (`encoder: true && hardware: true`). Older APKs only send decoder candidates (`encoder: false`)
-    // and therefore stay H.264-only automatically. AV1 is never advertised here because Kotlin's
-    // `HostScreenEncoder` only supports H.264 and HEVC.
-    if let Some(hevc) = candidates
-        .iter()
-        .filter(|c| {
-            c.encoder
-                && c.hardware
-                && !c.name.is_empty()
-                && Codec::parse_lossy(&c.codec) == Some(Codec::Hevc)
-                && c.max_width >= MIN_HOST_HW_ENCODER_WIDTH
-                && c.max_height >= MIN_HOST_HW_ENCODER_HEIGHT
-        })
-        .max_by_key(|c| {
-            (
-                c.low_latency,
-                u64::from(c.max_width) * u64::from(c.max_height),
-            )
-        })
-    {
-        caps.push(CodecCapability {
-            codec: Codec::Hevc,
-            hardware: true,
-            max_width: hevc.max_width.max(1920),
-            max_height: hevc.max_height.max(1080),
-            max_pixel_rate: 600_000_000,
-            screen_content_tools: false,
-            chroma: ChromaSubsampling::Yuv420,
-            // Align with `probed_decode_capabilities_for` and `rc_pipeline::default_codec_capabilities`:
-            // many Android hardware HEVC encoders omit `FEATURE_LowLatency` despite <10ms encode times.
-            latency_tier: LatencyTier::UltraLow,
-        });
-    }
-
-    if let Some(h264) = candidates
-        .iter()
-        .filter(|c| c.encoder && Codec::parse_lossy(&c.codec) == Some(Codec::H264))
-        .max_by_key(|c| {
-            (
-                c.hardware,
-                c.low_latency,
-                u64::from(c.max_width) * u64::from(c.max_height),
-            )
-        })
-    {
-        caps.push(CodecCapability {
-            codec: Codec::H264,
-            hardware: h264.hardware,
-            max_width: h264.max_width.max(1920),
-            max_height: h264.max_height.max(1080),
-            max_pixel_rate: 280_000_000,
-            screen_content_tools: false,
-            chroma: ChromaSubsampling::Yuv420,
-            latency_tier: if h264.hardware {
-                LatencyTier::UltraLow
-            } else {
-                LatencyTier::Normal
-            },
-        });
-    } else {
-        caps.push(CodecCapability {
-            codec: Codec::H264,
-            hardware: true,
-            max_width: 3840,
-            max_height: 2160,
-            max_pixel_rate: 280_000_000,
-            screen_content_tools: false,
-            chroma: ChromaSubsampling::Yuv420,
-            latency_tier: LatencyTier::UltraLow,
-        });
-    }
-
-    caps
+pub fn probed_encode_capabilities() -> Vec<CodecCapability> {
+    capabilities::probed_encode_capabilities_for(&get_codec_candidates())
 }
 
 pub fn probed_decode_capabilities() -> Vec<CodecCapability> {
-    probed_decode_capabilities_for(&get_codec_candidates(), prefer_hardware_decode())
+    capabilities::probed_decode_capabilities_for(&get_codec_candidates(), prefer_hardware_decode())
 }
 
-pub(crate) fn probed_decode_capabilities_for(
-    candidates: &[CodecCandidate],
-    prefer_hw: bool,
-) -> Vec<CodecCapability> {
-    let mut caps = Vec::new();
-
-    for target_codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
-        let best = candidates
-            .iter()
-            .filter(|c| !c.encoder && Codec::parse_lossy(&c.codec) == Some(target_codec))
-            .filter(|c| prefer_hw || !c.hardware)
-            .max_by_key(|c| {
-                (
-                    c.hardware,
-                    c.low_latency,
-                    u64::from(c.max_width) * u64::from(c.max_height),
-                )
-            });
-
-        let Some(cand) = best else {
-            continue;
-        };
-
-        // Only advertise AV1 / HEVC to the remote host when hardware acceleration is available and enabled.
-        if target_codec != Codec::H264 && (!prefer_hw || !cand.hardware) {
-            continue;
-        }
-
-        let max_w = cand.max_width.max(1920);
-        let max_h = cand.max_height.max(1080);
-        let default_rate = match target_codec {
-            Codec::H264 => 280_000_000,
-            Codec::Hevc => 600_000_000,
-            Codec::Av1 => 500_000_000,
-        };
-        let effective_hw = prefer_hw && cand.hardware;
-        let latency_tier = if !effective_hw {
-            LatencyTier::Normal
-        } else if cand.low_latency && target_codec != Codec::Av1 {
-            LatencyTier::UltraLow
-        } else if cand.low_latency || target_codec == Codec::Av1 {
-            LatencyTier::Low
-        } else {
-            LatencyTier::UltraLow
-        };
-
-        caps.push(CodecCapability {
-            codec: target_codec,
-            hardware: effective_hw,
-            max_width: max_w,
-            max_height: max_h,
-            max_pixel_rate: default_rate,
-            screen_content_tools: false,
-            chroma: ChromaSubsampling::Yuv420,
-            latency_tier,
-        });
-    }
-
-    if !caps.iter().any(|c| c.codec == Codec::H264) {
-        caps.push(CodecCapability {
-            codec: Codec::H264,
-            hardware: prefer_hw,
-            max_width: 3840,
-            max_height: 2160,
-            max_pixel_rate: 280_000_000,
-            screen_content_tools: false,
-            chroma: ChromaSubsampling::Yuv420,
-            latency_tier: if prefer_hw {
-                LatencyTier::UltraLow
-            } else {
-                LatencyTier::Normal
-            },
-        });
-    }
-
-    caps
+pub fn current_codec_evidence_snapshot() -> CodecEvidenceSnapshot {
+    let rev = DECODE_PREF_GEN.load(Ordering::Acquire).saturating_add(1);
+    capabilities::probed_codec_evidence_snapshot(
+        &get_codec_candidates(),
+        prefer_hardware_decode(),
+        rev,
+    )
 }
 
 pub fn request_keyframe() {
@@ -779,6 +599,10 @@ pub struct AndroidSurfaceDecoder {
     needs_keyframe: bool,
     pts_counter: u64,
     min_input_buffer_bytes: usize,
+    require_hardware: bool,
+    has_rendered_frame: bool,
+    rendered_baseline: u64,
+    consecutive_codec_errors: u8,
 }
 
 #[cfg(target_os = "android")]
@@ -786,7 +610,12 @@ unsafe impl Send for AndroidSurfaceDecoder {}
 
 #[cfg(target_os = "android")]
 impl AndroidSurfaceDecoder {
-    pub fn new(width: u32, height: u32, codec_kind: Codec) -> Self {
+    pub fn new_with_policy(
+        width: u32,
+        height: u32,
+        codec_kind: Codec,
+        require_hardware: bool,
+    ) -> Self {
         set_diag_stream_codec(codec_kind.as_str());
         Self::with_target(
             width,
@@ -794,6 +623,7 @@ impl AndroidSurfaceDecoder {
             codec_kind,
             DecoderTarget::Main,
             DecoderCounters::Main,
+            require_hardware,
         )
     }
 
@@ -811,6 +641,7 @@ impl AndroidSurfaceDecoder {
             codec_kind,
             DecoderTarget::Window(surface),
             DecoderCounters::Window(counters),
+            false,
         )
     }
 
@@ -820,6 +651,7 @@ impl AndroidSurfaceDecoder {
         codec_kind: Codec,
         target: DecoderTarget,
         counters: DecoderCounters,
+        require_hardware: bool,
     ) -> Self {
         Self {
             stream: DecoderStreamState::new(width, height, codec_kind),
@@ -832,10 +664,39 @@ impl AndroidSurfaceDecoder {
             needs_keyframe: true,
             pts_counter: 0,
             min_input_buffer_bytes: 0,
+            require_hardware,
+            has_rendered_frame: false,
+            rendered_baseline: 0,
+            consecutive_codec_errors: 0,
+        }
+    }
+
+    pub(super) fn surface_changed_or_detached(&self) -> bool {
+        let slot = match &self.target {
+            DecoderTarget::Main => surface_slot().lock().unwrap_or_else(|e| e.into_inner()),
+            DecoderTarget::Window(cell) => cell.state.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        slot.window == 0 || slot.generation != self.active_generation
+    }
+
+    pub(super) fn handle_runtime_codec_error(&mut self, msg: String) -> Result<DecodeOutput> {
+        let surface_transition = self.surface_changed_or_detached();
+        self.release_codec();
+        self.needs_keyframe = true;
+        if surface_transition {
+            self.consecutive_codec_errors = 0;
+            return Ok(DecodeOutput::Nothing);
+        }
+        self.consecutive_codec_errors = self.consecutive_codec_errors.saturating_add(1);
+        if self.consecutive_codec_errors >= 2 {
+            Err(Error::Decoder(msg))
+        } else {
+            self.return_need_keyframe()
         }
     }
 
     fn release_codec(&mut self) {
+        self.has_rendered_frame = false;
         if let Some(mut d) = self.drainer.take() {
             d.stop_and_join();
         }
@@ -864,13 +725,24 @@ impl AndroidSurfaceDecoder {
         };
         let mime = CString::new(mime_str).unwrap();
         let prefer_hw = prefer_hardware_decode();
-        let mut candidates: Vec<CodecCandidate> =
-            select_decoder_candidates(self.stream.codec_kind, &get_codec_candidates(), prefer_hw);
+        let all_candidates = get_codec_candidates();
+        let mut candidates: Vec<CodecCandidate> = select_decoder_candidates_for_attempt(
+            self.stream.codec_kind,
+            &all_candidates,
+            prefer_hw,
+            self.require_hardware,
+        );
         if candidates.is_empty() {
+            if self.require_hardware {
+                return Err(format!(
+                    "no hardware {} decoder candidate available",
+                    self.stream.codec_kind.as_str()
+                ));
+            }
             candidates.push(CodecCandidate {
                 codec: self.stream.codec_kind.as_str().to_string(),
                 name: String::new(),
-                hardware: prefer_hw,
+                hardware: false,
                 low_latency: prefer_hw,
                 max_width: 3840,
                 max_height: 2160,
@@ -1010,15 +882,28 @@ impl AndroidSurfaceDecoder {
                 } else {
                     cand.name.clone()
                 };
+                let actual_is_hw = cand.hardware && !classify_codec_name_is_software(&actual_name);
+                if self.require_hardware && !actual_is_hw {
+                    last_err = format!(
+                        "decoder {actual_name} is software, rejected by require_hardware policy"
+                    );
+                    unsafe {
+                        let _ = sys::AMediaCodec_stop(codec);
+                        let _ = sys::AMediaCodec_delete(codec);
+                    }
+                    break;
+                }
 
                 self.codec = codec;
+                self.has_rendered_frame = false;
+                self.rendered_baseline = self.counters.rendered();
                 self.drainer = Some(CodecOutputDrainer::spawn(codec, self.counters.clone()));
                 self.active_pref_gen = DECODE_PREF_GEN.load(Ordering::Acquire);
                 if matches!(self.target, DecoderTarget::Main) {
                     set_diag_codec(
                         self.stream.codec_kind.as_str(),
                         actual_name,
-                        cand.hardware,
+                        actual_is_hw,
                         low_lat,
                     );
                 }
@@ -1061,25 +946,6 @@ impl Decoder for AndroidSurfaceDecoder {
         deadline_ts: Timestamp,
     ) -> Result<DecodeOutput> {
         let _decode_timer = input_policy::DecodeDurationGuard::start();
-        if let Some(ref d) = self.drainer {
-            self.stream.apply_output_format_packed(d.take_output_size());
-        }
-
-        let parsed = self.stream.inspect_packet(data, kind);
-        if !parsed.has_payload {
-            self.needs_keyframe = true;
-            return Ok(DecodeOutput::Nothing);
-        }
-        let is_idr = parsed.is_idr;
-        let h264_csd = parsed.h264_csd;
-        let hevc_csd0 = parsed.hevc_csd0;
-        let csd_changed = parsed.csd_changed;
-
-        let is_main = matches!(self.target, DecoderTarget::Main);
-        if is_main && FORCE_KEYFRAME.swap(false, Ordering::AcqRel) {
-            self.needs_keyframe = true;
-        }
-
         let (window_guard, generation) = {
             let slot = match &self.target {
                 DecoderTarget::Main => surface_slot().lock().unwrap_or_else(|e| e.into_inner()),
@@ -1100,13 +966,16 @@ impl Decoder for AndroidSurfaceDecoder {
                 self.release_codec();
             }
             self.active_generation = generation;
+            self.consecutive_codec_errors = 0;
             self.needs_keyframe = true;
-            return Ok(DecodeOutput::Frame(self.dummy_frame(deadline_ts)));
+            // Surface 未绑定时不伪造解码成功帧，避免误触发 codec_choice_v1 二阶段 IDR 确认。
+            return Ok(DecodeOutput::Nothing);
         }
 
         if self.active_generation != generation {
             self.release_codec();
             self.active_generation = generation;
+            self.consecutive_codec_errors = 0;
             self.needs_keyframe = true;
         }
 
@@ -1114,6 +983,32 @@ impl Decoder for AndroidSurfaceDecoder {
         if self.active_pref_gen != pref_gen {
             self.release_codec();
             self.active_pref_gen = pref_gen;
+            self.consecutive_codec_errors = 0;
+            self.needs_keyframe = true;
+        }
+
+        if let Some(ref d) = self.drainer {
+            if let Some(rc) = d.take_fatal_error() {
+                let codec_str = self.stream.codec_kind.as_str();
+                return self.handle_runtime_codec_error(format!(
+                    "AMediaCodec output dequeue error {rc} for {codec_str}"
+                ));
+            }
+            self.stream.apply_output_format_packed(d.take_output_size());
+        }
+
+        let parsed = self.stream.inspect_packet(data, kind);
+        if !parsed.has_payload {
+            self.needs_keyframe = true;
+            return Ok(DecodeOutput::Nothing);
+        }
+        let is_idr = parsed.is_idr;
+        let h264_csd = parsed.h264_csd;
+        let hevc_csd0 = parsed.hevc_csd0;
+        let csd_changed = parsed.csd_changed;
+
+        let is_main = matches!(self.target, DecoderTarget::Main);
+        if is_main && FORCE_KEYFRAME.swap(false, Ordering::AcqRel) {
             self.needs_keyframe = true;
         }
 
@@ -1124,7 +1019,7 @@ impl Decoder for AndroidSurfaceDecoder {
                     self.needs_keyframe = true;
                     return self.return_need_keyframe();
                 }
-                Err(err) => return Err(Error::InvalidConfig(err)),
+                Err(err) => return Err(Error::Decoder(err)),
             }
         }
 
@@ -1162,7 +1057,7 @@ pub struct AndroidSurfaceDecoder {
 
 #[cfg(not(target_os = "android"))]
 impl AndroidSurfaceDecoder {
-    pub fn new(width: u32, height: u32, codec: Codec) -> Self {
+    pub fn new_with_policy(width: u32, height: u32, codec: Codec, _require_hardware: bool) -> Self {
         set_diag_stream_codec(codec.as_str());
         Self { width, height }
     }

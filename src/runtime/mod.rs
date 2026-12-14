@@ -13,10 +13,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rc_client_core::app_prefs::{ConnectionMode, DEFAULT_BITRATE_BPS, DEFAULT_FPS};
 use rc_client_core::auth_client::{save_auth_session, AuthSessionManager, StoredAuthSession};
 use rc_client_core::cert_manager::CertManager;
+#[cfg(test)]
 use rc_client_core::codec_selector::{
     cached_or_platform_decode_caps, cached_or_platform_encode_caps,
-    default_hardware_caps_cache_path, save_hardware_caps_cache,
-    trigger_default_hardware_caps_probe, HardwareCapsCacheEntry, HardwareCapsCacheKey,
+};
+use rc_client_core::codec_selector::{
+    default_hardware_caps_cache_path, reload_default_hardware_caps_from_disk,
+    save_hardware_caps_cache, trigger_default_hardware_caps_probe, HardwareCapsCacheEntry,
+    HardwareCapsCacheKey,
 };
 use rc_client_core::config_paths::{acquire_file_lock, ENV_CONFIG_DIR};
 use rc_client_core::host_bridge::HostHandle;
@@ -112,6 +116,7 @@ pub(super) struct HostSlot {
 }
 
 pub struct AndroidRuntime {
+    pub(super) files_dir: PathBuf,
     pub(super) device_name: Mutex<String>,
     pub(super) device_key: String,
     pub(super) auth_path: PathBuf,
@@ -140,6 +145,10 @@ static RUNTIME: OnceLock<Arc<AndroidRuntime>> = OnceLock::new();
 /// Lock order: `INIT_LOCK` -> (`CODEC_CANDIDATES` | `DEBUG_LOG_DIR_EXPLICIT` -> `DEBUG_LOG_DIR_OVERRIDE` | `rt.device_name`).
 /// Never acquire `INIT_LOCK` from media hot paths or while holding any runtime/signal/host/lan/session lock.
 static INIT_LOCK: Mutex<()> = Mutex::new(());
+/// Leaf lock serializing `warm_hardware_caps_cache` snapshot -> save -> reload so concurrent
+/// `setPreferHardwareDecode` / `initRuntime` calls never write a stale snapshot over a newer toggle.
+/// Lock order: strictly below `INIT_LOCK`, never acquired while holding `AndroidRuntime::session`.
+static WARM_CAPS_LOCK: Mutex<()> = Mutex::new(());
 /// Leaf lock protecting the explicit debug-log directory flag and its sync into `core::debug_log`.
 /// Never nest `RUNTIME`, `signal`, `host`, `lan`, or `session` locks inside this lock.
 static DEBUG_LOG_DIR_EXPLICIT: Mutex<bool> = Mutex::new(false);
@@ -232,26 +241,30 @@ fn configure_rc_config_dir(files_dir: &Path) {
     }
 }
 
-/// Persists Android's already-probed MediaCodec encode/decode capabilities to
-/// `hardware-caps-cache.json` under `files_dir` and warms `rc_client_core::codec_selector`'s
-/// process store before any session connects so cold-start sessions immediately see accurate
-/// hardware capabilities on both host and controller sides.
-fn warm_hardware_caps_cache(files_dir: &Path) {
+/// Persists Android's already-probed MediaCodec encode/decode capabilities and evidence to
+/// `hardware-caps-cache.json` under `files_dir` and synchronously reloads `PROCESS_HW_CAPS_STORE`
+/// so both cold-start and active sessions immediately observe accurate capabilities after
+/// `initRuntime` or `setPreferHardwareDecode`.
+pub(super) fn warm_hardware_caps_cache(files_dir: &Path) {
+    let _warm_guard = WARM_CAPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     configure_rc_config_dir(files_dir);
     let enc = rc_pipeline::platform_encode_capabilities();
     let dec = rc_pipeline::platform_decode_capabilities();
+    let evidence = rc_pipeline::platform_codec_evidence_snapshot_with_caps(&enc, &dec);
     let refinement = rc_pipeline::platform_refinement_capability();
-    let entry = HardwareCapsCacheEntry::new(
+    let entry = HardwareCapsCacheEntry::new_with_evidence(
         HardwareCapsCacheKey::current_default(),
-        enc.clone(),
-        dec.clone(),
+        enc,
+        dec,
+        evidence.encode,
+        evidence.decode,
         refinement,
     );
     let cache_path = default_hardware_caps_cache_path();
     let _ = save_hardware_caps_cache(&cache_path, &entry);
-    // Initializes `PROCESS_HW_CAPS_STORE` synchronously from the freshly written cache file,
-    // or triggers an async refresh if the store was already populated earlier with stale caps.
-    if cached_or_platform_decode_caps(true) != dec || cached_or_platform_encode_caps(true) != enc {
+    // Reload from disk synchronously so PROCESS_HW_CAPS_STORE and its revision advance
+    // immediately without waiting on an async probe thread; fall back to async probe if disk I/O failed.
+    if !reload_default_hardware_caps_from_disk() {
         let _ = trigger_default_hardware_caps_probe();
     }
 }
@@ -301,6 +314,7 @@ pub(super) fn build_android_runtime(
     let lan = LanDiscoveryHandle::spawn(instance_id, device_name.clone());
 
     Ok(Arc::new(AndroidRuntime {
+        files_dir: clean_files_dir,
         device_name: Mutex::new(device_name),
         device_key,
         auth_path,

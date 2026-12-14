@@ -4,10 +4,11 @@ use std::sync::{Arc, RwLockReadGuard};
 use std::time::Duration;
 
 use rc_client_core::app_prefs::ConnectionMode;
-use rc_client_core::display_ctrl::{DisplayControlMsg, StreamCodec};
+use rc_client_core::display_ctrl::{CodecChoiceMode, DisplayControlMsg, StreamCodec};
 use rc_client_core::server_config::{parse_device_id_input, ServerConnectionState};
 use rc_client_core::session_bridge::{
-    SessionCommand, SessionHandle, SessionMtlsBundle, SessionUpdate, UiSessionConfig,
+    CodecChoiceSnapshot, SessionCommand, SessionHandle, SessionMtlsBundle, SessionUpdate,
+    UiSessionConfig,
 };
 use rc_client_core::signal_client::{ConnectGrant, SignalClientHandle};
 use rc_client_core::ui_error::{
@@ -426,7 +427,13 @@ impl AndroidRuntime {
 
     pub fn set_decode_mode(&self, prefer_hw: bool) {
         set_prefer_hardware_decode(prefer_hw);
+        super::warm_hardware_caps_cache(&self.files_dir);
         self.request_idr();
+    }
+
+    pub fn codec_choice_snapshot(&self) -> Option<CodecChoiceSnapshot> {
+        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+        g.active_handle().and_then(|h| h.codec_choice_snapshot())
     }
 
     pub fn send_command(&self, cmd_json: &Value) -> Result<(), String> {
@@ -480,11 +487,31 @@ impl AndroidRuntime {
                     }
                 }
             }
+            "set_codec_choice" => {
+                let mode = match cmd_json["mode"].as_str().unwrap_or("auto").trim() {
+                    "manual" => CodecChoiceMode::Manual,
+                    _ => CodecChoiceMode::Auto,
+                };
+                let codec = cmd_json["codec"]
+                    .as_str()
+                    .and_then(StreamCodec::parse_lossy);
+                if mode == CodecChoiceMode::Manual && codec.is_none() {
+                    return Err("手动切换编码缺少有效的 codec 参数".to_string());
+                }
+                handle.set_codec_choice(mode, codec);
+            }
+            "trigger_codec_reprobe" => {
+                handle.trigger_codec_reprobe();
+            }
             "set_decode_mode" => {
                 let prefer_hw = cmd_json["preferHardware"].as_bool().unwrap_or(true);
                 set_prefer_hardware_decode(prefer_hw);
+                // 先释放会话读锁后再刷新磁盘缓存与全局能力存储，避免持会话锁做磁盘 I/O。
                 request_keyframe();
                 handle.request_idr();
+                drop(g);
+                super::warm_hardware_caps_cache(&self.files_dir);
+                return Ok(());
             }
             "set_media_paused" => {
                 let paused = cmd_json["paused"].as_bool().unwrap_or(false);
