@@ -868,6 +868,7 @@ fn open_session_config_keeps_prefer_hardware_true_when_software_decode_requested
         bitrate_bps: 14_000_000,
         connection_mode: None,
         tools_only: false,
+        still_refinement_enabled: None,
     };
     let cfg = build_ui_session_config(
         &req,
@@ -942,6 +943,7 @@ fn open_session_rejects_raw_ip_target_with_validation_invalid_input() {
         bitrate_bps: 14_000_000,
         connection_mode: None,
         tools_only: false,
+        still_refinement_enabled: None,
     };
     let err = rt
         .open_session(req)
@@ -1105,4 +1107,51 @@ fn window_command_errors_never_echo_payloads() {
     let privacy_err =
         parse_privacy_after_unlock(Some(&serde_json::json!({"mode": "hunter2"}))).unwrap_err();
     assert!(!privacy_err.contains("hunter2"));
+}
+
+#[test]
+fn build_ui_session_config_still_refinement_follows_30m_threshold_and_explicit_override() {
+    let make_cfg = |req: &OpenSessionRequest, init_bps: u32| {
+        build_ui_session_config(
+            req,
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+            0,
+            0,
+            60,
+            init_bps,
+            ConnectionMode::Auto,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            Some("604928235".to_string()),
+            None,
+            Some("test-android".to_string()),
+        )
+    };
+
+    // Omitted field follows 30 Mbps boundary (< 30M => true, >= 30M => false).
+    let req_default: OpenSessionRequest =
+        serde_json::from_str(r#"{"target":"604928235","watchOnly":false}"#).unwrap();
+    assert!(req_default.still_refinement_enabled.is_none());
+    assert!(make_cfg(&req_default, 29_999_999).still_refinement_enabled);
+    assert!(!make_cfg(&req_default, 30_000_000).still_refinement_enabled);
+    assert!(!make_cfg(&req_default, 60_000_000).still_refinement_enabled);
+
+    // Explicit override always wins regardless of bitrate.
+    let req_on: OpenSessionRequest = serde_json::from_str(
+        r#"{"target":"604928235","watchOnly":false,"stillRefinementEnabled":true}"#,
+    )
+    .unwrap();
+    assert!(make_cfg(&req_on, 30_000_000).still_refinement_enabled);
+
+    let req_off: OpenSessionRequest = serde_json::from_str(
+        r#"{"target":"604928235","watchOnly":false,"stillRefinementEnabled":false}"#,
+    )
+    .unwrap();
+    assert!(!make_cfg(&req_off, 14_000_000).still_refinement_enabled);
 }

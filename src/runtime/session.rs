@@ -130,6 +130,9 @@ pub(super) fn build_ui_session_config(
     cfg.force_relay = force_relay;
     cfg.connection_mode = connection_mode;
     cfg.tools_only = req.tools_only;
+    cfg.still_refinement_enabled = req.still_refinement_enabled.unwrap_or_else(|| {
+        rc_client_core::app_prefs::default_still_refinement_for_bitrate(init_bps)
+    });
     // mTLS 1.3 is enforced unconditionally across all paths.
     cfg.encrypt_connection = true;
     cfg.mtls_config = mtls_config;
@@ -521,7 +524,7 @@ impl AndroidRuntime {
                 handle.send(SessionCommand::ProbeNow);
             }
             "set_still_refinement_enabled" => {
-                let enabled = cmd_json["enabled"].as_bool().unwrap_or(true);
+                let enabled = cmd_json["enabled"].as_bool().unwrap_or(false);
                 handle.send(SessionCommand::SetStillRefinementEnabled { enabled });
             }
             "lock_remote_screen" => {

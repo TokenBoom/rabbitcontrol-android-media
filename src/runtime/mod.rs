@@ -76,6 +76,8 @@ pub struct OpenSessionRequest {
     pub connection_mode: Option<String>,
     #[serde(default)]
     pub tools_only: bool,
+    #[serde(default)]
+    pub still_refinement_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
