@@ -961,7 +961,7 @@ impl AndroidCaptureBackend {
             self.last_rel_us = rel_us;
             self.seq = self.seq.saturating_add(1);
 
-            let ts = Timestamp(u32::try_from(rel_us).unwrap_or(u32::MAX));
+            let ts = Timestamp(rel_us as u32);
             return Ok(Some(CapturedFrame {
                 texture: FrameTexture::Cpu(CpuFrame {
                     width: 1,
@@ -1001,7 +1001,7 @@ impl AndroidCaptureBackend {
 
         if emit_native_failed {
             self.seq = self.seq.saturating_add(1);
-            let ts = Timestamp(u32::try_from(self.last_rel_us).unwrap_or(u32::MAX));
+            let ts = Timestamp(self.last_rel_us as u32);
             return Ok(Some(CapturedFrame {
                 texture: FrameTexture::Cpu(CpuFrame {
                     width: 1,
@@ -1021,7 +1021,7 @@ impl AndroidCaptureBackend {
         if emit_mismatch {
             // 不推进 `self.last_rel_us`，避免干扰后续正常帧的单调时间戳基线。
             self.seq = self.seq.saturating_add(1);
-            let ts = Timestamp(u32::try_from(self.last_rel_us).unwrap_or(u32::MAX));
+            let ts = Timestamp(self.last_rel_us as u32);
             return Ok(Some(CapturedFrame {
                 texture: FrameTexture::Cpu(CpuFrame {
                     width: 1,
@@ -1264,3 +1264,7 @@ pub(crate) fn host_queue_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 #[path = "host_android_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "host_android_wrap_tests.rs"]
+mod host_android_wrap_tests;

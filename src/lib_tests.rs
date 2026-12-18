@@ -337,3 +337,12 @@ fn window_drop_jni_cancel_maps_error_channel_and_preserves_legacy_commands() {
         );
     }
 }
+
+#[test]
+fn android_media_provider_opts_into_clock_wrap() {
+    crate::platform_android::register_android_hooks();
+    assert!(rc_pipeline::platform_supports_host_clock_wrap(true));
+    assert!(rc_pipeline::platform_supports_client_clock_wrap(true));
+    assert!(rc_pipeline::platform_supports_host_clock_wrap(false));
+    assert!(rc_pipeline::platform_supports_client_clock_wrap(false));
+}

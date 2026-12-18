@@ -351,6 +351,14 @@ impl PlatformMediaProvider for AndroidMediaProvider {
     fn create_renderer(&self, _cfg: &PipelineConfig) -> Result<(Box<dyn Renderer>, &'static str)> {
         Ok((Box::new(AndroidSurfaceRenderer), "surfaceview"))
     }
+
+    fn supports_host_clock_wrap(&self) -> bool {
+        true
+    }
+
+    fn supports_client_clock_wrap(&self) -> bool {
+        true
+    }
 }
 
 struct AndroidPlatformHooks;
