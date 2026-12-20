@@ -359,6 +359,28 @@ impl PlatformMediaProvider for AndroidMediaProvider {
     fn supports_client_clock_wrap(&self) -> bool {
         true
     }
+
+    fn hardware_cache_fingerprint(&self) -> Option<(String, String)> {
+        DEVICE_HARDWARE_INFO
+            .get()
+            .and_then(hardware_cache_fingerprint_from_info)
+    }
+}
+
+fn hardware_cache_fingerprint_from_info(info: &DeviceHardwareInfo) -> Option<(String, String)> {
+    let gpu = info.gpu_model.trim();
+    let cpu = info.cpu_model.trim();
+    let os = info.os_version.trim();
+    if os.is_empty() {
+        return None;
+    }
+    let device_part = match (!gpu.is_empty(), !cpu.is_empty()) {
+        (true, true) => format!("{gpu}|{cpu}"),
+        (true, false) => gpu.to_string(),
+        (false, true) => cpu.to_string(),
+        (false, false) => return None,
+    };
+    Some((device_part, os.to_string()))
 }
 
 struct AndroidPlatformHooks;
@@ -774,6 +796,11 @@ mod tests {
 
     #[test]
     fn android_hardware_info_is_available_to_core() {
+        let _global = crate::runtime::GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(AndroidMediaProvider.hardware_cache_fingerprint(), None);
+
         set_device_hardware_info(DeviceHardwareInfo {
             cpu_model: "  Qualcomm SM8650  ".into(),
             total_memory_mb: 16384,
@@ -789,6 +816,13 @@ mod tests {
         assert_eq!(reported.os_version, "Android 15 (API 35)");
         assert_eq!(reported.gpu_model, "Adreno (TM) 750");
         assert!(reported.mac_address.is_empty());
+        assert_eq!(
+            rc_pipeline::platform_hardware_cache_fingerprint(),
+            Some((
+                "Adreno (TM) 750|Qualcomm SM8650".to_string(),
+                "Android 15 (API 35)".to_string(),
+            ))
+        );
     }
 
     #[test]
@@ -1074,5 +1108,69 @@ mod tests {
 
         clear_network_interfaces_snapshot();
         assert!(set_network_interfaces_snapshot_json("not-json").is_err());
+    }
+
+    #[test]
+    fn hardware_cache_fingerprint_uses_device_and_os_fields_and_skips_incomplete() {
+        let full = DeviceHardwareInfo {
+            cpu_model: "Snapdragon 8 Gen 3".into(),
+            gpu_model: "Adreno (TM) 750".into(),
+            os_version: "Android 15 (API 35)".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            hardware_cache_fingerprint_from_info(&full),
+            Some((
+                "Adreno (TM) 750|Snapdragon 8 Gen 3".to_string(),
+                "Android 15 (API 35)".to_string()
+            ))
+        );
+
+        let gpu_only = DeviceHardwareInfo {
+            gpu_model: "Mali-G715".into(),
+            os_version: "Android 14 (API 34)".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            hardware_cache_fingerprint_from_info(&gpu_only),
+            Some(("Mali-G715".to_string(), "Android 14 (API 34)".to_string()))
+        );
+
+        let cpu_only = DeviceHardwareInfo {
+            cpu_model: "Dimensity 9300".into(),
+            os_version: "Android 15 (API 35)".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            hardware_cache_fingerprint_from_info(&cpu_only),
+            Some((
+                "Dimensity 9300".to_string(),
+                "Android 15 (API 35)".to_string()
+            ))
+        );
+
+        let padded_cpu_only = DeviceHardwareInfo {
+            gpu_model: "  \t ".into(),
+            cpu_model: "  Dimensity 9300  ".into(),
+            os_version: " Android 15 ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            hardware_cache_fingerprint_from_info(&padded_cpu_only),
+            Some(("Dimensity 9300".to_string(), "Android 15".to_string()))
+        );
+
+        let missing_os = DeviceHardwareInfo {
+            gpu_model: "Adreno 750".into(),
+            os_version: "   ".into(),
+            ..Default::default()
+        };
+        assert_eq!(hardware_cache_fingerprint_from_info(&missing_os), None);
+
+        let missing_hw = DeviceHardwareInfo {
+            os_version: "Android 15".into(),
+            ..Default::default()
+        };
+        assert_eq!(hardware_cache_fingerprint_from_info(&missing_hw), None);
     }
 }
