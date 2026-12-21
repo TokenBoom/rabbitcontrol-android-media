@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::window_drop;
 
 pub(super) const NO_ACTIVE_SESSION_MSG: &str = "当前无活动会话";
-const SESSION_SWITCHED_MSG: &str = "会话已切换，操作结果未确认";
+pub(super) const SESSION_SWITCHED_MSG: &str = "会话已切换，操作结果未确认";
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CLOSE_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -48,6 +48,7 @@ impl BorrowState {
 
 pub(super) trait ManagedSession {
     fn is_running(&self) -> bool;
+    fn peer_supports_password_verify(&self) -> bool;
     fn request_lock_on_disconnect(&self);
     fn detach_all_terminals(&self);
     fn send_disconnect(&self);
@@ -66,6 +67,10 @@ pub(super) trait ManagedSession {
 impl ManagedSession for SessionHandle {
     fn is_running(&self) -> bool {
         SessionHandle::is_running(self)
+    }
+
+    fn peer_supports_password_verify(&self) -> bool {
+        SessionHandle::peer_supports_password_verify(self)
     }
 
     fn request_lock_on_disconnect(&self) {
@@ -303,18 +308,29 @@ where
     )?
 }
 
+/// Returns `true` only when an active session is installed, still running, and its peer advertised
+/// online password verification support.
+pub(super) fn peer_supports_password_verify<H: ManagedSession>(
+    slot: &RwLock<SessionSlot<H>>,
+) -> bool {
+    let guard = slot.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .active_handle()
+        .is_some_and(|h| h.is_running() && h.peer_supports_password_verify())
+}
+
 /// Branches `window_cancel_file_drop` before acquiring the general session read lock so
 /// synchronous file-thread cancellation never holds `slot.read()`.
-pub(super) fn dispatch_session_command<'slot, 'cmd, H, F>(
+pub(super) fn dispatch_session_command<'slot, H, F>(
     slot: &'slot RwLock<SessionSlot<H>>,
-    cmd_json: &'cmd Value,
+    cmd_json: &mut Value,
     on_locked_command: F,
 ) -> Result<(), String>
 where
     H: ManagedSession,
-    F: FnOnce(RwLockReadGuard<'slot, SessionSlot<H>>, &'cmd str) -> Result<(), String>,
+    F: FnOnce(RwLockReadGuard<'slot, SessionSlot<H>>, &str, &mut Value) -> Result<(), String>,
 {
-    let kind = cmd_json["type"].as_str().unwrap_or("");
+    let kind = cmd_json["type"].as_str().unwrap_or("").to_string();
     if kind == "window_cancel_file_drop" {
         return cancel_window_file_drop(slot, cmd_json);
     }
@@ -322,7 +338,7 @@ where
     if guard.active_handle().is_none() {
         return Err(NO_ACTIVE_SESSION_MSG.to_string());
     }
-    on_locked_command(guard, kind)
+    on_locked_command(guard, &kind, cmd_json)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

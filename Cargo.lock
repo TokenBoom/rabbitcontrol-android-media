@@ -655,6 +655,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

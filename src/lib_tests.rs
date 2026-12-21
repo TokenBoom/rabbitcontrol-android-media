@@ -323,10 +323,7 @@ fn window_drop_jni_cancel_maps_error_channel_and_preserves_legacy_commands() {
     let no_session = Err("当前无活动会话".to_string());
     assert_eq!(
         map_session_command_jni_error("window_cancel_file_drop", no_session),
-        Some((
-            codes::VALIDATION_INVALID_INPUT,
-            "当前无活动会话".to_string()
-        ))
+        Some((codes::SESSION_NOT_FOUND, "当前无活动会话".to_string()))
     );
 
     // Non-window legacy commands keep their fire-and-forget JNI contract.

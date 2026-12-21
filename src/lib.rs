@@ -421,25 +421,21 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendSessionCo
     command_json: JString,
 ) {
     catch_unwind_void(|| {
-        let Some(rt) = runtime::global_runtime() else {
-            return;
-        };
-        let Some(raw) = jstr_to_string(&mut env, &command_json) else {
-            return;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            return;
-        };
-        let kind = val["type"].as_str().unwrap_or("");
-        if let Some((code, detail)) = map_session_command_jni_error(kind, rt.send_command(&val)) {
+        let raw = jstr_to_string(&mut env, &command_json).map(zeroize::Zeroizing::new);
+        let dispatch =
+            runtime::global_runtime().map(|rt| move |val: &mut Value| rt.send_command(val));
+        if let Some((code, detail)) = execute_session_command_json(raw, dispatch) {
             // Legacy commands keep their fire-and-forget contract; window-mode and unlock commands
             // surface failures as a structured UiError (messages never echo passwords or payloads).
-            throw_resolved_ui_error(&mut env, code, Some(detail));
+            throw_resolved_ui_error(&mut env, code, detail);
         }
     });
 }
 
-/// Session commands added with window mode that report failures to Kotlin instead of dropping them.
+/// Session commands that surface failures to Kotlin as a structured `UiError` instead of dropping
+/// them: window-mode controls/drops and interactive unlock/password-verify requests.
+/// `cancel_desktop_unlock` is intentionally excluded (best-effort fire-and-forget, like
+/// `cancel_remote_update`), so canceling after a session has already ended never throws.
 pub(crate) fn reports_command_errors(kind: &str) -> bool {
     matches!(
         kind,
@@ -457,7 +453,44 @@ pub(crate) fn map_session_command_jni_error(
     result: Result<(), String>,
 ) -> Option<(&'static str, String)> {
     let msg = result.err()?;
-    reports_command_errors(kind).then_some((codes::VALIDATION_INVALID_INPUT, msg))
+    reports_command_errors(kind)
+        .then_some((runtime::unlock::classify_session_command_error(&msg), msg))
+}
+
+/// Executes a raw `Core.sendSessionCommand` JSON payload with sensitive-field zeroization.
+///
+/// - Null or malformed JSON payloads fail fast with fixed non-echoing `UiError` codes so
+///   error-reporting commands (e.g. `verify_system_password`) never hang waiting for a reply.
+/// - When the runtime is not initialized (`dispatch.is_none()`), error-reporting commands throw
+///   `service.runtime_not_initialized`, while legacy fire-and-forget commands remain silent.
+pub(crate) fn execute_session_command_json<F>(
+    raw: Option<zeroize::Zeroizing<String>>,
+    dispatch: Option<F>,
+) -> Option<(&'static str, Option<String>)>
+where
+    F: FnOnce(&mut Value) -> Result<(), String>,
+{
+    let Some(raw) = raw else {
+        return Some((
+            codes::VALIDATION_INVALID_INPUT,
+            Some("无效的会话指令".to_string()),
+        ));
+    };
+    let parsed = serde_json::from_str::<Value>(&raw);
+    // Wipe the raw JSON string (which may contain plaintext passwords) immediately after parsing.
+    drop(raw);
+    let Ok(val) = parsed else {
+        // Never include `serde_json::Error` text in detail, as it may reference secret input.
+        return Some((codes::VALIDATION_INVALID_JSON, None));
+    };
+    let mut cmd = runtime::unlock::ZeroizingCommandJson::new(val);
+    let kind = cmd["type"].as_str().unwrap_or("").to_string();
+    let Some(dispatch) = dispatch else {
+        return reports_command_errors(&kind)
+            .then_some((codes::SERVICE_RUNTIME_NOT_INITIALIZED, None));
+    };
+    let result = dispatch(&mut cmd);
+    map_session_command_jni_error(&kind, result).map(|(code, detail)| (code, Some(detail)))
 }
 
 #[no_mangle]

@@ -9,9 +9,9 @@ use serde_json::json;
 
 use super::{
     cancel_window_file_drop_with_hook, close_slot, dispatch_session_command, install_session,
-    prepare_for_open, start_window_file_drop, start_window_file_drop_with_hook, CloseSlotResult,
-    InstallOutcome, ManagedSession, OpenPrepOutcome, SessionSlot, NO_ACTIVE_SESSION_MSG,
-    SESSION_SWITCHED_MSG,
+    peer_supports_password_verify, prepare_for_open, start_window_file_drop,
+    start_window_file_drop_with_hook, CloseSlotResult, InstallOutcome, ManagedSession,
+    OpenPrepOutcome, SessionSlot, NO_ACTIVE_SESSION_MSG, SESSION_SWITCHED_MSG,
 };
 
 const SAFETY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -22,6 +22,7 @@ type CancelHandler = Box<dyn FnOnce(u64) -> bool + Send>;
 
 struct FakeSessionState {
     running: AtomicBool,
+    supports_password_verify: AtomicBool,
     panic_at: Mutex<Option<&'static str>>,
     lock_on_disconnect_calls: AtomicUsize,
     detach_terminals_calls: AtomicUsize,
@@ -38,6 +39,7 @@ impl FakeSessionState {
     fn new() -> Self {
         Self {
             running: AtomicBool::new(true),
+            supports_password_verify: AtomicBool::new(false),
             panic_at: Mutex::new(None),
             lock_on_disconnect_calls: AtomicUsize::new(0),
             detach_terminals_calls: AtomicUsize::new(0),
@@ -127,6 +129,10 @@ impl FakeSession {
 impl ManagedSession for FakeSession {
     fn is_running(&self) -> bool {
         self.state.running.load(Ordering::Acquire)
+    }
+
+    fn peer_supports_password_verify(&self) -> bool {
+        self.state.supports_password_verify.load(Ordering::Acquire)
     }
 
     fn request_lock_on_disconnect(&self) {
@@ -312,12 +318,12 @@ fn d2_cancel_window_file_drop_branches_before_read_lock_in_enqueue_and_reply_pha
         install_fake(&slot, &epoch, 1, session);
 
         let slot_bg = Arc::clone(&slot);
-        let cmd = json!({
+        let mut cmd = json!({
             "type": "window_cancel_file_drop",
             "blobId": HIGH_BIT_BLOB_ID,
         });
         let worker = thread::spawn(move || {
-            dispatch_session_command(&slot_bg, &cmd, |_g, _kind| {
+            dispatch_session_command(&slot_bg, &mut cmd, |_g, _kind, _cmd| {
                 panic!("window_cancel_file_drop must branch before general session read lock")
             })
         });
@@ -353,12 +359,13 @@ fn d2_cancel_window_file_drop_branches_before_read_lock_in_enqueue_and_reply_pha
     let (session, state) = FakeSession::new();
     install_fake(&slot, &epoch, 1, session);
 
-    let bad_cmd = json!({ "type": "window_cancel_file_drop", "blobId": "bad" });
-    assert!(dispatch_session_command(&slot, &bad_cmd, |_, _| Ok(())).is_err());
+    let mut bad_cmd = json!({ "type": "window_cancel_file_drop", "blobId": "bad" });
+    assert!(dispatch_session_command(&slot, &mut bad_cmd, |_, _, _| Ok(())).is_err());
     assert_eq!(state.cancel_calls.load(Ordering::Acquire), 0);
 
     let mut locked_kind = String::new();
-    let ok_res = dispatch_session_command(&slot, &json!({ "type": "probe_now" }), |g, kind| {
+    let mut probe_cmd = json!({ "type": "probe_now" });
+    let ok_res = dispatch_session_command(&slot, &mut probe_cmd, |g, kind, _| {
         assert!(g.active_handle().is_some());
         locked_kind = kind.to_string();
         Ok(())
@@ -425,11 +432,10 @@ fn d3_out_of_order_borrows_early_return_and_panic_release_once_and_join_once() {
 
     let slot_b = Arc::clone(&slot);
     let handle_b = thread::spawn(move || {
-        dispatch_session_command(
-            &slot_b,
-            &json!({ "type": "window_cancel_file_drop", "blobId": 202u64 }),
-            |_, _| panic!("cancel must branch before lock"),
-        )
+        let mut cmd = json!({ "type": "window_cancel_file_drop", "blobId": 202u64 });
+        dispatch_session_command(&slot_b, &mut cmd, |_, _, _| {
+            panic!("cancel must branch before lock")
+        })
     });
     b_entered_rx.recv_timeout(SAFETY_TIMEOUT).unwrap();
 
@@ -928,4 +934,71 @@ fn panic_while_releasing_media_allows_reclaim() {
         OpenPrepOutcome::Ready
     );
     assert_eq!(state.join_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn peer_supports_password_verify_enforces_active_and_running_across_slot_states() {
+    let slot = RwLock::new(SessionSlot::<FakeSession>::default());
+    let epoch = AtomicU64::new(1);
+
+    // Idle slot -> false.
+    assert!(!peer_supports_password_verify(&slot));
+
+    // Active(running=true, supports=false) -> false.
+    let (session, state) = FakeSession::new();
+    install_fake(&slot, &epoch, 1, session);
+    assert!(!peer_supports_password_verify(&slot));
+
+    // Active(running=true, supports=true) -> true.
+    state
+        .supports_password_verify
+        .store(true, Ordering::Release);
+    assert!(peer_supports_password_verify(&slot));
+
+    // Session thread exited before disconnect_session cleared slot -> must return false.
+    state.running.store(false, Ordering::Release);
+    assert!(!peer_supports_password_verify(&slot));
+
+    // Restore running=true and hold an in-flight borrow so close_slot times out into PendingReclaim.
+    state.running.store(true, Ordering::Release);
+    assert!(peer_supports_password_verify(&slot));
+    let borrow = super::borrow_active_session(&slot).expect("active borrow");
+    assert_eq!(
+        disconnect(&slot, false, Duration::ZERO, || {}),
+        CloseSlotResult::TimedOut
+    );
+    // PendingReclaim -> false even though the old handle still reports running && supports.
+    assert!(!peer_supports_password_verify(&slot));
+    drop(borrow);
+
+    // Closing state -> false.
+    let (closing_entered_tx, closing_entered_rx) = mpsc::channel();
+    let (release_close_tx, release_close_rx) = mpsc::channel();
+    let slot = Arc::new(RwLock::new(SessionSlot::<FakeSession>::default()));
+    let (session2, state2) = FakeSession::new();
+    state2
+        .supports_password_verify
+        .store(true, Ordering::Release);
+    install_fake(&slot, &epoch, 1, session2);
+    struct Gate(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            let _ = self.1.recv_timeout(SAFETY_TIMEOUT);
+        }
+    }
+    let target = slot.read().unwrap().disconnect_target();
+    let slot_bg = Arc::clone(&slot);
+    let closer = thread::spawn(move || {
+        close_slot(&slot_bg, target, false, SAFETY_TIMEOUT, move || {
+            Gate(closing_entered_tx, release_close_rx)
+        })
+    });
+    closing_entered_rx
+        .recv_timeout(SAFETY_TIMEOUT)
+        .expect("closer entered Closing");
+    assert!(!peer_supports_password_verify(&slot));
+    let _ = release_close_tx.send(());
+    assert_eq!(closer.join().unwrap(), CloseSlotResult::Closed);
+    assert!(!peer_supports_password_verify(&slot));
 }

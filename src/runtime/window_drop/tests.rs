@@ -228,7 +228,7 @@ fn window_drop_reports_no_active_session_and_keeps_json_window_id_range() {
     let _cleanup = TempDirCleanup(temp_dir);
 
     let cancel_err = rt
-        .send_command(&json!({
+        .send_command(&mut json!({
             "type": "window_cancel_file_drop",
             "blobId": HIGH_BIT_BLOB_ID,
         }))

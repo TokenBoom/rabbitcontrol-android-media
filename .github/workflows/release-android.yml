@@ -241,6 +241,11 @@ jobs:
             exit 1
           fi
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
       - name: Pin rabbitcontrol-core & verify Cargo.lock
         id: core_meta
         env:
@@ -383,11 +388,6 @@ jobs:
 
           print(f"Verified {len(matched)} Cargo.lock rabbitcontrol-core packages pinned to {verified_tag} ({verified_commit})")
           PY
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2

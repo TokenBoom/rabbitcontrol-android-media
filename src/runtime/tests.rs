@@ -1107,6 +1107,42 @@ fn only_window_and_unlock_commands_report_errors_to_kotlin() {
 }
 
 #[test]
+fn idle_runtime_peer_supports_password_verify_is_false_and_unlock_commands_fail_without_session() {
+    let (rt, temp_dir) = build_isolated_test_runtime("idle-unlock-bridge");
+
+    assert!(!rt.peer_supports_password_verify());
+
+    let mut verify_cmd = serde_json::json!({
+        "type": "verify_system_password",
+        "password": "hunter2-secret",
+        "username": "alice",
+    });
+    let verify_err = rt
+        .send_command(&mut verify_cmd)
+        .expect_err("verify_system_password without active session must fail");
+    assert_eq!(verify_err, "当前无活动会话");
+    assert_eq!(
+        crate::map_session_command_jni_error("verify_system_password", Err(verify_err)),
+        Some((
+            rc_client_core::ui_error::codes::SESSION_NOT_FOUND,
+            "当前无活动会话".to_string()
+        ))
+    );
+
+    let mut cancel_cmd = serde_json::json!({ "type": "cancel_desktop_unlock" });
+    let cancel_err = rt
+        .send_command(&mut cancel_cmd)
+        .expect_err("cancel_desktop_unlock without active session returns internal err");
+    assert_eq!(cancel_err, "当前无活动会话");
+    assert_eq!(
+        crate::map_session_command_jni_error("cancel_desktop_unlock", Err(cancel_err)),
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn window_command_errors_never_echo_payloads() {
     use super::session::{parse_privacy_after_unlock, parse_window_id};
     let id_err = parse_window_id(&serde_json::json!("secret-window-42")).unwrap_err();

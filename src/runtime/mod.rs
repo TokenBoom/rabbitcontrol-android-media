@@ -526,6 +526,7 @@ pub(crate) fn collect_signal_lan_addrs(preferred: &[SocketAddr]) -> Vec<String> 
 mod active_session;
 mod host;
 mod session;
+pub(crate) mod unlock;
 pub(crate) mod window_drop;
 use active_session::SessionSlot;
 pub use session::decode_mouse_button;
@@ -535,6 +536,8 @@ mod debug_log_tests;
 mod ipv6_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unlock_tests;
 
 impl AndroidRuntime {
     pub fn cert_manager(&self) -> Arc<CertManager> {
