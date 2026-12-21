@@ -439,6 +439,12 @@ impl AndroidRuntime {
         g.active_handle().and_then(|h| h.codec_choice_snapshot())
     }
 
+    pub fn peer_supports_password_verify(&self) -> bool {
+        let g = self.session.read().unwrap_or_else(|e| e.into_inner());
+        g.active_handle()
+            .is_some_and(|h| h.peer_supports_password_verify())
+    }
+
     pub fn send_command(&self, cmd_json: &Value) -> Result<(), String> {
         active_session::dispatch_session_command(&self.session, cmd_json, |g, kind| {
             self.dispatch_locked_command(g, kind, cmd_json)
@@ -644,6 +650,12 @@ impl AndroidRuntime {
                     .filter(|s| !s.is_empty());
                 let privacy = parse_privacy_after_unlock(cmd_json.get("privacyAfterUnlock"))?;
                 handle.submit_desktop_unlock(password, username, privacy)?;
+            }
+            "cancel_desktop_unlock" => handle.cancel_desktop_unlock(),
+            "verify_system_password" => {
+                let password = cmd_json["password"].as_str().unwrap_or("").to_string();
+                let username = cmd_json["username"].as_str().map(str::to_string);
+                handle.submit_verify_system_password(password, username)?;
             }
             other => return Err(format!("未知会话指令: {other}")),
         }

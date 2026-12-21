@@ -51,6 +51,7 @@ pub fn core_info_json() -> Value {
         "beaconVersion": info.beacon_version,
         "abiVersion": info.abi_version,
         "codecChoiceV1": true,
+        "autoUnlockV1": true,
         // Backward-compatible aliases
         "coreGitSha": info.git_commit,
         "builtAt": info.build_timestamp,
@@ -442,7 +443,11 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_sendSessionCo
 pub(crate) fn reports_command_errors(kind: &str) -> bool {
     matches!(
         kind,
-        "window_ctrl" | "window_text" | "window_cancel_file_drop" | "desktop_unlock"
+        "window_ctrl"
+            | "window_text"
+            | "window_cancel_file_drop"
+            | "desktop_unlock"
+            | "verify_system_password"
     )
 }
 
@@ -483,6 +488,24 @@ pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_codecChoiceSn
         let snapshot = runtime::global_runtime().and_then(|rt| rt.codec_choice_snapshot());
         let payload = json!({ "snapshot": snapshot }).to_string();
         string_to_jstr(env, &payload)
+    })
+}
+
+/// Additive ABI v2 JNI entry: whether the active session's host accepts `verify_system_password`.
+/// `false` without a session, and against hosts that predate the online password check.
+#[no_mangle]
+pub extern "system" fn Java_com_rabbitcontrol_android_session_Core_peerSupportsPasswordVerify(
+    _: JNIEnv,
+    _: JObject,
+) -> jboolean {
+    catch_unwind_jboolean(|| {
+        let supported =
+            runtime::global_runtime().is_some_and(|rt| rt.peer_supports_password_verify());
+        if supported {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        }
     })
 }
 

@@ -1091,10 +1091,17 @@ fn only_window_and_unlock_commands_report_errors_to_kotlin() {
         "window_text",
         "window_cancel_file_drop",
         "desktop_unlock",
+        "verify_system_password",
     ] {
         assert!(crate::reports_command_errors(kind), "{kind}");
     }
-    for kind in ["set_watch_only", "terminal_unlock", "request_idr", ""] {
+    for kind in [
+        "set_watch_only",
+        "terminal_unlock",
+        "request_idr",
+        "cancel_desktop_unlock",
+        "",
+    ] {
         assert!(!crate::reports_command_errors(kind), "{kind}");
     }
 }
