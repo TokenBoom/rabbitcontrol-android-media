@@ -992,6 +992,118 @@ mod tests {
     }
 
     #[test]
+    fn hevc_role_capabilities_distinguish_encode_and_decode() {
+        let _global = crate::runtime::GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _media_guard = crate::ndk_media::media_test_lock();
+
+        struct RestoreMediaState {
+            prev_cands: Vec<CodecCandidate>,
+            prev_pref: bool,
+        }
+        impl Drop for RestoreMediaState {
+            fn drop(&mut self) {
+                crate::ndk_media::set_prefer_hardware_decode(self.prev_pref);
+                set_codec_candidates(std::mem::take(&mut self.prev_cands));
+            }
+        }
+        let _restore = RestoreMediaState {
+            prev_cands: crate::ndk_media::get_codec_candidates(),
+            prev_pref: crate::ndk_media::prefer_hardware_decode(),
+        };
+
+        register_android_hooks();
+        let provider = AndroidMediaProvider;
+
+        let hw_hevc_dec = CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.qti.hevc.decoder.low_latency".to_string(),
+            hardware: true,
+            low_latency: true,
+            max_width: 4096,
+            max_height: 2176,
+            encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
+        };
+        let hw_hevc_enc = CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.qti.hevc.encoder".to_string(),
+            hardware: true,
+            low_latency: false,
+            max_width: 4096,
+            max_height: 2176,
+            encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
+        };
+        let sw_hevc_dec = CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.android.hevc.decoder".to_string(),
+            hardware: false,
+            low_latency: false,
+            max_width: 3840,
+            max_height: 2160,
+            encoder: false,
+            supports_vbr: true,
+            supports_cbr: true,
+        };
+        let sw_hevc_enc = CodecCandidate {
+            codec: "hevc".to_string(),
+            name: "c2.android.hevc.encoder".to_string(),
+            hardware: false,
+            low_latency: false,
+            max_width: 3840,
+            max_height: 2160,
+            encoder: true,
+            supports_vbr: true,
+            supports_cbr: true,
+        };
+
+        // 1. Decode-only HW HEVC device: decode true (when HW decode preferred), encode false.
+        crate::ndk_media::set_prefer_hardware_decode(true);
+        set_codec_candidates(vec![hw_hevc_dec.clone()]);
+        assert!(!provider.supports_hevc());
+        assert!(!provider.supports_hevc_encode());
+        assert!(provider.supports_hevc_decode());
+        assert!(!rc_pipeline::platform_supports_hevc());
+        assert!(!rc_pipeline::platform_supports_hevc_encode());
+        assert!(rc_pipeline::platform_supports_hevc_decode());
+
+        // Disabling hardware decode preference turns off HEVC hardware decode capability.
+        crate::ndk_media::set_prefer_hardware_decode(false);
+        assert!(!provider.supports_hevc_decode());
+        assert!(!rc_pipeline::platform_supports_hevc_decode());
+
+        // 2. Encode-only HW HEVC device: encode true, decode false.
+        crate::ndk_media::set_prefer_hardware_decode(true);
+        set_codec_candidates(vec![hw_hevc_enc.clone()]);
+        assert!(provider.supports_hevc());
+        assert!(provider.supports_hevc_encode());
+        assert!(!provider.supports_hevc_decode());
+        assert!(rc_pipeline::platform_supports_hevc());
+        assert!(rc_pipeline::platform_supports_hevc_encode());
+        assert!(!rc_pipeline::platform_supports_hevc_decode());
+
+        // 3. Software-only HEVC encoder & decoder: both roles stay false.
+        set_codec_candidates(vec![sw_hevc_dec, sw_hevc_enc]);
+        assert!(!provider.supports_hevc());
+        assert!(!provider.supports_hevc_encode());
+        assert!(!provider.supports_hevc_decode());
+        assert!(!rc_pipeline::platform_supports_hevc_encode());
+        assert!(!rc_pipeline::platform_supports_hevc_decode());
+
+        // 4. Both HW HEVC encoder and decoder: both roles true.
+        set_codec_candidates(vec![hw_hevc_dec, hw_hevc_enc]);
+        assert!(provider.supports_hevc());
+        assert!(provider.supports_hevc_encode());
+        assert!(provider.supports_hevc_decode());
+        assert!(rc_pipeline::platform_supports_hevc_encode());
+        assert!(rc_pipeline::platform_supports_hevc_decode());
+    }
+
+    #[test]
     fn host_wallpaper_jpeg_validates_wire_limit_and_survives_reset_host_queues() {
         let _guard = crate::ndk_media::media_test_lock();
         let _queue_guard = crate::host_android::host_queue_test_lock();
